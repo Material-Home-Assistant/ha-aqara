@@ -20,6 +20,7 @@ from .const import (
     DEFAULT_RTSP_PORT,
     DEFAULT_TALKBACK_TCP_PORT,
     MAX_CAMERA_CONNECTIONS,
+    TCP_PROBE_INTERVAL_SECONDS,
 )
 from .discovery import async_query_aqara_mdns
 from .rtsp_gatekeeper import AqaraG100SingleConnGatekeeper
@@ -62,6 +63,8 @@ class AqaraG100LocalClient:
         self.firmware_version: str | None = None
         self.mdns_txt: dict[str, str] = {}
         self._last_mdns_probe: float = 0.0
+        self._last_probe_ts: float = 0.0
+        self._cached_probe: dict[str, Any] | None = None
 
         self.gatekeeper = AqaraG100SingleConnGatekeeper(
             camera_ip=self.camera_ip,
@@ -149,8 +152,28 @@ class AqaraG100LocalClient:
                 with suppress(Exception):
                     await writer.wait_closed()
 
-    async def async_probe_camera(self) -> dict[str, Any]:
-        """Probe camera RTSP (8554), audio P2P (54324), and local mDNS."""
+    async def async_probe_camera(self, *, force: bool = False) -> dict[str, Any]:
+        """Probe camera RTSP (8554), audio P2P (54324), and local mDNS with caching."""
+        now = time.monotonic()
+        if (
+            not force
+            and self._cached_probe is not None
+            and self._cached_probe.get("online")
+            and (now - self._last_probe_ts) < TCP_PROBE_INTERVAL_SECONDS
+        ):
+            return dict(self._cached_probe)
+
+        if (
+            not force
+            and self._cached_probe is not None
+            and self.gatekeeper.get_telemetry().is_transmitting
+            and (now - self._last_probe_ts) < (TCP_PROBE_INTERVAL_SECONDS * 2.0)
+        ):
+            cached = dict(self._cached_probe)
+            cached["online"] = True
+            cached["rtsp_port_open"] = True
+            return cached
+
         (rtsp_open, rtsp_latency), (talkback_open, talkback_latency), _ = (
             await asyncio.gather(
                 self.async_probe_tcp_port(self.rtsp_port),
@@ -159,7 +182,7 @@ class AqaraG100LocalClient:
             )
         )
         latency = rtsp_latency if rtsp_latency is not None else talkback_latency
-        return {
+        result = {
             "online": rtsp_open or talkback_open,
             "rtsp_port_open": rtsp_open,
             "talkback_port_open": talkback_open,
@@ -167,6 +190,9 @@ class AqaraG100LocalClient:
             "firmware_version": self.firmware_version,
             "mdns_txt": self.mdns_txt,
         }
+        self._last_probe_ts = now
+        self._cached_probe = result
+        return dict(result)
 
     async def async_stop_transmission(self) -> None:
         """Immediately disconnect the active RTSP session on the gatekeeper."""
@@ -211,6 +237,7 @@ class AqaraG100LocalClient:
             except AqaraAppError as err:
                 _LOGGER.warning("Errore sincronizzazione Privacy su App Aqara: %s", err)
                 raise AqaraG100Error(str(err)) from err
+            self.aqara_app.schedule_config_refresh(16.0)
 
     async def async_set_status_led(self, enabled: bool) -> None:
         """Toggle G100 status LED via Aqara Home App API."""
@@ -219,6 +246,7 @@ class AqaraG100LocalClient:
             await self.aqara_app.async_set_status_led(enabled)
         except AqaraAppError as err:
             raise AqaraG100Error(str(err)) from err
+        self.aqara_app.schedule_config_refresh(16.0)
 
     async def async_set_spotlight(self, enabled: bool) -> None:
         """Toggle G100 built-in LED spotlight/flash via Aqara Home App API."""
@@ -227,6 +255,7 @@ class AqaraG100LocalClient:
             await self.aqara_app.async_set_spotlight(enabled)
         except AqaraAppError as err:
             raise AqaraG100Error(str(err)) from err
+        self.aqara_app.schedule_config_refresh(16.0)
 
     async def async_set_resource(
         self, resource_id: str, value: str | int, label: str = ""
@@ -237,6 +266,7 @@ class AqaraG100LocalClient:
             await self.aqara_app.async_set_resource(resource_id, value, label)
         except AqaraAppError as err:
             raise AqaraG100Error(str(err)) from err
+        self.aqara_app.schedule_config_refresh(16.0)
 
     async def async_play_audio(self, audio_source: str) -> int:
         """Play audio file/URL to the G100 speaker locally over LAN (TCP 54324 / UDP 54323)."""
@@ -245,15 +275,19 @@ class AqaraG100LocalClient:
         except (OSError, TimeoutError, RuntimeError) as err:
             raise AqaraG100Error(f"Errore invio audio locale alla G100: {err}") from err
 
-    async def async_poll_aqara_app(self) -> dict[str, Any]:
+    async def async_poll_aqara_app(
+        self, *, include_config: bool | None = None
+    ) -> dict[str, Any]:
         """Poll sleep, status LED, spotlight, config resources, and AI/motion sensors."""
         if not self.aqara_app.is_configured:
             return self._empty_aqara_poll()
         await self._async_ensure_aqara_device_id()
         try:
-            return await self.aqara_app.async_poll_device_resources()
+            return await self.aqara_app.async_poll_device_resources(
+                include_config=include_config
+            )
         except AqaraAppError as err:
-            _LOGGER.debug("Aqara App poll error for %s: %s", self.camera_ip, err)
+            _LOGGER.warning("Aqara App poll error for %s: %s", self.camera_ip, err)
             return self._empty_aqara_poll()
 
     async def async_run_diagnostic_scan(self) -> str:

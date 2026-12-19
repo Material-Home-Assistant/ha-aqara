@@ -85,6 +85,7 @@ class AqaraG100SingleConnGatekeeper:
         self._last_upstream_ts = 0.0
         self._rate_window_start = 0.0
         self._rate_window_bytes = 0
+        self._last_telemetry_push_ts = 0.0
 
         self._active_upstream_writer: asyncio.StreamWriter | None = None
         self._active_downstream_writer: asyncio.StreamWriter | None = None
@@ -224,6 +225,7 @@ class AqaraG100SingleConnGatekeeper:
         self._is_transmitting = False
         self._bitrate_kbps = 0.0
         self._rate_window_bytes = 0
+        self._last_telemetry_push_ts = 0.0
         return had_active
 
     async def _reject_client(
@@ -391,13 +393,23 @@ class AqaraG100SingleConnGatekeeper:
                     if session_bytes >= 8192 or data.lstrip().startswith(b"$"):
                         self._is_transmitting = True
                     elapsed = now - self._rate_window_start
+                    rate_updated = False
                     if elapsed >= 1.0:
                         self._bitrate_kbps = (
                             self._rate_window_bytes * 8.0 / 1000.0
                         ) / elapsed
                         self._rate_window_start = now
                         self._rate_window_bytes = 0
+                        rate_updated = True
                     if self._is_transmitting and not was_transmitting:
+                        self._last_telemetry_push_ts = now
+                        self._notify_state_change()
+                    elif (
+                        rate_updated
+                        and self._is_transmitting
+                        and (now - self._last_telemetry_push_ts) >= 2.0
+                    ):
+                        self._last_telemetry_push_ts = now
                         self._notify_state_change()
 
         tasks = [

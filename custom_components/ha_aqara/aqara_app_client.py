@@ -22,6 +22,7 @@ with suppress(ImportError):
     from homeassistant.util import dt as dt_util
 
 from .const import (
+    AQARA_CONFIG_POLL_INTERVAL_SECONDS,
     AQARA_REGIONS,
     AQARA_SIGNING_FALLBACKS,
     DEFAULT_AQARA_REGION,
@@ -307,17 +308,30 @@ class AqaraAppClient:
         self._signing_probed: bool = False
 
         # Cached working RIDs, period range, and request shapes
+        self._login_lock = asyncio.Lock()
         self._sleep_rid: str | None = None
         self._led_rid: str | None = None
         self._led_period_range: tuple[int, int] | None = None
         self._query_uses_resource_ids: bool = False
         self._write_mode: str | None = None
 
+        # Dual-rate polling state (fast AI traits every ~4s, static config RIDs every ~60s)
+        self._last_config_poll_ts: float = 0.0
+        self._next_config_poll_ts: float = 0.0
+        self._consecutive_poll_errors: int = 0
+
         # Edge-triggered event timestamp tracking (motion, person, sound, pet, package, vehicle)
+        self._event_baseline_ready: bool = False
         self._event_ts: dict[str, int] = {}
         self._event_until: dict[str, float] = {}
         self._last_motion_ts_ms: int = 0
         self._last_motion_iso: str | None = None
+
+    def schedule_config_refresh(self, delay_seconds: float = 0.0) -> None:
+        """Schedule a config RID poll after delay_seconds (e.g. after cloud write propagation)."""
+        target = time.monotonic() + max(0.0, delay_seconds)
+        if self._next_config_poll_ts == 0.0 or target < self._next_config_poll_ts:
+            self._next_config_poll_ts = target
 
     @property
     def is_configured(self) -> bool:
@@ -404,6 +418,15 @@ class AqaraAppClient:
             raise AqaraAppError(f"Unexpected Aqara response format for {url}")
         return parsed
 
+    async def _async_refresh_login_locked(self, failed_token: str | None) -> None:
+        """Serialize Aqara re-login so concurrent polls never invalidate each other's token."""
+        async with self._login_lock:
+            if failed_token is None and self.token:
+                return
+            if failed_token is not None and self.token and self.token != failed_token:
+                return
+            await self.async_login()
+
     async def _async_signed_request(
         self,
         method: str,
@@ -415,10 +438,11 @@ class AqaraAppClient:
         include_token: bool = True,
         retry_on_auth: bool = True,
     ) -> dict[str, Any]:
-        """Send a signed request with code-106 signing fallback and token refresh."""
+        """Send a signed request with code-106 signing fallback and locked token refresh."""
         if include_token and not self.token and self.email and self.password:
-            await self.async_login()
+            await self._async_refresh_login_locked(None)
 
+        token_used = self.token
         url = f"{self.server}{path}{url_query}"
         data = await self._raw_request(
             method, url, sign_source, data=body, include_token=include_token
@@ -447,6 +471,7 @@ class AqaraAppClient:
 
         code = data.get("code")
         msg = str(data.get("message") or data.get("msg") or "")
+        msg_lower = msg.lower()
         code_int: int | None = None
         with suppress(TypeError, ValueError):
             code_int = int(code) if code is not None else None
@@ -458,11 +483,17 @@ class AqaraAppClient:
             and self.password
             and (
                 (code_int is not None and code_int in _AUTH_FAIL_CODES)
-                or "token" in msg.lower()
+                or "token" in msg_lower
+                or "login" in msg_lower
+                or "expire" in msg_lower
             )
         ):
-            _LOGGER.debug("Aqara token expired (code=%s), re-logging in", code)
-            await self.async_login()
+            _LOGGER.debug(
+                "Aqara token expired (code=%s, msg=%s), refreshing session",
+                code,
+                msg,
+            )
+            await self._async_refresh_login_locked(token_used)
             return await self._async_signed_request(
                 method,
                 path,
@@ -694,14 +725,41 @@ class AqaraAppClient:
                 ],
                 "needParam": True,
             }
-            with suppress(AqaraAppError):
+            try:
                 resp = await self._async_post("/app/v1.0/lumi/app/qlink/trait/read", payload)
-                if resp.get("code") == 0:
-                    result = resp.get("result")
-                    if isinstance(result, list) and result and isinstance(result[0], dict):
-                        traits = result[0].get("traits")
-                        if isinstance(traits, list):
-                            out.extend(t for t in traits if isinstance(t, dict))
+            except AqaraAppError as err:
+                self._consecutive_poll_errors += 1
+                if self._consecutive_poll_errors in (1, 15) or self._consecutive_poll_errors % 30 == 0:
+                    _LOGGER.warning(
+                        "Aqara trait poll failed (%dx) for %s: %s",
+                        self._consecutive_poll_errors,
+                        self.device_id,
+                        err,
+                    )
+                continue
+
+            if resp.get("code") == 0:
+                if self._consecutive_poll_errors > 0:
+                    _LOGGER.info(
+                        "Aqara trait poll recovered for %s after %d errors",
+                        self.device_id,
+                        self._consecutive_poll_errors,
+                    )
+                    self._consecutive_poll_errors = 0
+                result = resp.get("result")
+                if isinstance(result, list) and result and isinstance(result[0], dict):
+                    traits = result[0].get("traits")
+                    if isinstance(traits, list):
+                        out.extend(t for t in traits if isinstance(t, dict))
+            else:
+                self._consecutive_poll_errors += 1
+                if self._consecutive_poll_errors in (1, 15) or self._consecutive_poll_errors % 30 == 0:
+                    _LOGGER.warning(
+                        "Aqara trait poll returned code=%s (%s) for %s",
+                        resp.get("code"),
+                        resp.get("message") or resp.get("msg") or "unknown",
+                        self.device_id,
+                    )
         return out
 
     async def _async_query_named_resources(
@@ -1180,12 +1238,7 @@ class AqaraAppClient:
         recent_ts = ts_sec > 0 and (time.time() - ts_sec) <= MOTION_HOLD_SECONDS
 
         prev_ts = self._event_ts.get(kind, 0)
-        fresh_edge = (
-            prev_ts > 0
-            and ts_ms > prev_ts
-            and ts_sec > 0
-            and (time.time() - ts_sec) <= 300
-        )
+        fresh_edge = self._event_baseline_ready and ts_ms > prev_ts and ts_sec > 0
         if ts_ms > prev_ts:
             self._event_ts[kind] = ts_ms
             if (
@@ -1208,8 +1261,10 @@ class AqaraAppClient:
                 self._last_motion_ts_ms = max(self._last_motion_ts_ms, ts_ms)
                 self._last_motion_iso = _format_local_timestamp(ts_sec)
 
-    async def async_poll_device_resources(self) -> dict[str, Any]:
-        """Poll sleep/privacy, status LED, config resources, and all V3 AI sensors."""
+    async def async_poll_device_resources(
+        self, *, include_config: bool | None = None
+    ) -> dict[str, Any]:
+        """Poll fast V3 AI traits every cycle and static config RIDs on a slower cadence."""
         now = time.monotonic()
         snapshot: dict[str, Any] = {
             "connected": False,
@@ -1230,64 +1285,87 @@ class AqaraAppClient:
         if not self.is_configured or not self.device_id:
             return snapshot
 
-        all_rids = list(
-            RID_CAMERA_SLEEP_LIST
-            + RID_PRIVACY_VIDEO_SWITCH_LIST
-            + (RID_STATUS_LED_PACKED_PERIOD, RID_SPOTLIGHT)
-            + RID_STATUS_LED_LIST
-            + RID_MOTION_LIST
-            + RID_PERSON_LIST
-            + RID_SOUND_LIST
-            + G100_POLL_CONFIG_RIDS
+        should_poll_config = (
+            include_config
+            if include_config is not None
+            else (
+                self._last_config_poll_ts == 0.0
+                or (self._next_config_poll_ts > 0.0 and now >= self._next_config_poll_ts)
+                or (now - self._last_config_poll_ts) >= AQARA_CONFIG_POLL_INTERVAL_SECONDS
+            )
         )
-        entries, named_map, traits = await asyncio.gather(
-            self._async_query_resources(all_rids),
-            self._async_query_named_resources([RID_PRIVACY_SET_VIDEO]),
-            self.async_query_traits(list(G100_POLL_TRAITS)),
-        )
-        snapshot["connected"] = bool(entries or named_map or traits or self.token)
+
+        entries: list[dict[str, Any]] = []
+        named_map: dict[str, Any] = {}
+        if should_poll_config:
+            all_rids = list(
+                RID_CAMERA_SLEEP_LIST
+                + RID_PRIVACY_VIDEO_SWITCH_LIST
+                + (RID_STATUS_LED_PACKED_PERIOD, RID_SPOTLIGHT)
+                + RID_STATUS_LED_LIST
+                + RID_MOTION_LIST
+                + RID_PERSON_LIST
+                + RID_SOUND_LIST
+                + G100_POLL_CONFIG_RIDS
+            )
+            entries, named_map, traits = await asyncio.gather(
+                self._async_query_resources(all_rids),
+                self._async_query_named_resources([RID_PRIVACY_SET_VIDEO]),
+                self.async_query_traits(list(G100_POLL_TRAITS)),
+            )
+            if entries or named_map:
+                self._last_config_poll_ts = now
+                self._next_config_poll_ts = 0.0
+        else:
+            traits = await self.async_query_traits(list(G100_POLL_TRAITS))
+
+        snapshot["connected"] = bool(traits or entries or named_map)
 
         sleep_rid_val: bool | None = None
         video_switch_val: bool | None = None
-        if named_map.get(RID_PRIVACY_SET_VIDEO) is not None:
-            video_switch_val = _is_truthy_value(named_map[RID_PRIVACY_SET_VIDEO])
 
-        resources_map: dict[str, str] = {}
-        for item in entries:
-            rid = str(item.get("resourceId") or item.get("resId") or "")
-            val = item.get("value")
-            ts = item.get("timeStamp") or item.get("timestamp")
-            if not rid or val is None:
-                continue
+        if should_poll_config and (entries or named_map):
+            if named_map.get(RID_PRIVACY_SET_VIDEO) is not None:
+                video_switch_val = _is_truthy_value(named_map[RID_PRIVACY_SET_VIDEO])
 
-            if rid in G100_POLL_CONFIG_RIDS:
-                resources_map[rid] = str(val)
+            resources_map: dict[str, str] = {}
+            for item in entries:
+                rid = str(item.get("resourceId") or item.get("resId") or "")
+                val = item.get("value")
+                ts = item.get("timeStamp") or item.get("timestamp")
+                if not rid or val is None:
+                    continue
 
-            if rid == "14.125.85":
-                sleep_rid_val = _is_truthy_value(val)
-            elif rid in RID_CAMERA_SLEEP_LIST and sleep_rid_val is None:
-                sleep_rid_val = _is_truthy_value(val)
-            elif rid in RID_PRIVACY_VIDEO_SWITCH_LIST:
-                video_switch_val = _is_truthy_value(val)
-            elif rid == RID_STATUS_LED_PACKED_PERIOD:
-                with suppress(TypeError, ValueError):
+                if rid in G100_POLL_CONFIG_RIDS:
+                    resources_map[rid] = str(val)
+
+                if rid == "14.125.85":
+                    sleep_rid_val = _is_truthy_value(val)
+                elif rid in RID_CAMERA_SLEEP_LIST and sleep_rid_val is None:
+                    sleep_rid_val = _is_truthy_value(val)
+                elif rid in RID_PRIVACY_VIDEO_SWITCH_LIST:
+                    video_switch_val = _is_truthy_value(val)
+                elif rid == RID_STATUS_LED_PACKED_PERIOD:
+                    with suppress(TypeError, ValueError):
+                        if self._led_rid is None:
+                            self._led_rid = rid
+                        _, s_min, e_min = decode_packed_led_period(val)
+                        self._led_period_range = (s_min, e_min)
+                        snapshot["status_led"] = is_led_currently_enabled_from_period(val)
+                elif rid == RID_SPOTLIGHT:
+                    snapshot["spotlight"] = _is_truthy_value(val)
+                elif rid in RID_STATUS_LED_LIST:
                     if self._led_rid is None:
                         self._led_rid = rid
-                    _, s_min, e_min = decode_packed_led_period(val)
-                    self._led_period_range = (s_min, e_min)
-                    snapshot["status_led"] = is_led_currently_enabled_from_period(val)
-            elif rid == RID_SPOTLIGHT:
-                snapshot["spotlight"] = _is_truthy_value(val)
-            elif rid in RID_STATUS_LED_LIST:
-                if self._led_rid is None:
-                    self._led_rid = rid
-                snapshot["status_led"] = _is_truthy_value(val)
-            elif rid in RID_MOTION_LIST:
-                self._update_event_window(kind="motion", val=val, ts_raw=ts, now=now)
-            elif rid in RID_PERSON_LIST:
-                self._update_event_window(kind="person", val=val, ts_raw=ts, now=now)
-            elif rid in RID_SOUND_LIST:
-                self._update_event_window(kind="sound", val=val, ts_raw=ts, now=now)
+                    snapshot["status_led"] = _is_truthy_value(val)
+                elif rid in RID_MOTION_LIST:
+                    self._update_event_window(kind="motion", val=val, ts_raw=ts, now=now)
+                elif rid in RID_PERSON_LIST:
+                    self._update_event_window(kind="person", val=val, ts_raw=ts, now=now)
+                elif rid in RID_SOUND_LIST:
+                    self._update_event_window(kind="sound", val=val, ts_raw=ts, now=now)
+
+            snapshot["resources"] = resources_map
 
         trait_kind_map = {
             TRAIT_G100_OCCUPANCY: "motion",
@@ -1314,7 +1392,11 @@ class AqaraAppClient:
                     kind=trait_kind_map[path], val=val, ts_raw=ts, now=now
                 )
 
-        # Unify real Privacy / Sleep status across 14.125.85, set_video/14.74.85, and CameraActiveStatus (2.136.32930)
+        if traits:
+            self._event_baseline_ready = True
+
+        # Unify real Privacy / Sleep status across fast CameraActiveStatus (2.136.32930)
+        # and freshly polled sleep RIDs (14.125.85, set_video/14.74.85).
         if sleep_rid_val is True or video_switch_val is False or trait_active is False:
             snapshot["privacy_sleep"] = True
         elif video_switch_val is True or trait_active is True or sleep_rid_val is False:
@@ -1327,7 +1409,6 @@ class AqaraAppClient:
         snapshot["vehicle_detected"] = now < self._event_until.get("vehicle", 0.0)
         snapshot["sound_detected"] = now < self._event_until.get("sound", 0.0)
         snapshot["last_motion_event"] = self._last_motion_iso
-        snapshot["resources"] = resources_map
         return snapshot
 
     async def async_run_full_diagnostic(self, camera_ip: str) -> str:
