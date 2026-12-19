@@ -307,7 +307,9 @@ class AqaraG100DataUpdateCoordinator(DataUpdateCoordinator[AqaraG100State]):
     async def _async_update_data(self) -> AqaraG100State:
         """Poll local TCP ports, gatekeeper telemetry, and Aqara App sensors."""
         probe = await self.client.async_probe_camera()
-        app_state = await self.client.async_poll_aqara_app()
+        app_state = await self.client.async_poll_aqara_app(
+            suppress_events=self.privacy_mode
+        )
         telemetry = self.client.gatekeeper.get_telemetry()
         online = bool(probe["online"])
 
@@ -346,6 +348,7 @@ class AqaraG100DataUpdateCoordinator(DataUpdateCoordinator[AqaraG100State]):
             elif now >= self._resource_override_until.get(rid, 0.0):
                 self._resource_values[rid] = str(app_val)
 
+        events_allowed = not self.privacy_mode
         return self._build_state(
             online=online,
             rtsp_port_open=bool(probe["rtsp_port_open"]),
@@ -353,12 +356,12 @@ class AqaraG100DataUpdateCoordinator(DataUpdateCoordinator[AqaraG100State]):
             latency_ms=probe["latency_ms"],
             telemetry=telemetry,
             aqara_app_connected=bool(app_state.get("connected", False)),
-            motion_detected=bool(app_state.get("motion_detected", False)),
-            person_detected=bool(app_state.get("person_detected", False)),
-            pet_detected=bool(app_state.get("pet_detected", False)),
-            package_detected=bool(app_state.get("package_detected", False)),
-            vehicle_detected=bool(app_state.get("vehicle_detected", False)),
-            sound_detected=bool(app_state.get("sound_detected", False)),
+            motion_detected=events_allowed and bool(app_state.get("motion_detected", False)),
+            person_detected=events_allowed and bool(app_state.get("person_detected", False)),
+            pet_detected=events_allowed and bool(app_state.get("pet_detected", False)),
+            package_detected=events_allowed and bool(app_state.get("package_detected", False)),
+            vehicle_detected=events_allowed and bool(app_state.get("vehicle_detected", False)),
+            sound_detected=events_allowed and bool(app_state.get("sound_detected", False)),
             last_motion_event=app_state.get("last_motion_event"),
             firmware_version=probe.get("firmware_version"),
             camera_active=app_state.get("camera_active"),
@@ -371,6 +374,7 @@ class AqaraG100DataUpdateCoordinator(DataUpdateCoordinator[AqaraG100State]):
         self._privacy_override_until = time.monotonic() + 15.0
         self.privacy_mode = enabled
         if enabled:
+            self.client.aqara_app.clear_active_events()
             await self._async_stop_ha_streams()
         try:
             await self.client.async_set_privacy_mode(enabled)

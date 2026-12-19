@@ -276,7 +276,10 @@ class AqaraG100LocalClient:
             raise AqaraG100Error(f"Errore invio audio locale alla G100: {err}") from err
 
     async def async_poll_aqara_app(
-        self, *, include_config: bool | None = None
+        self,
+        *,
+        include_config: bool | None = None,
+        suppress_events: bool = False,
     ) -> dict[str, Any]:
         """Poll sleep, status LED, spotlight, config resources, and AI/motion sensors."""
         if not self.aqara_app.is_configured:
@@ -284,7 +287,8 @@ class AqaraG100LocalClient:
         await self._async_ensure_aqara_device_id()
         try:
             return await self.aqara_app.async_poll_device_resources(
-                include_config=include_config
+                include_config=include_config,
+                suppress_events=suppress_events,
             )
         except AqaraAppError as err:
             _LOGGER.warning("Aqara App poll error for %s: %s", self.camera_ip, err)

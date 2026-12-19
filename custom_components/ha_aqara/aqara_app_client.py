@@ -327,6 +327,10 @@ class AqaraAppClient:
         self._last_motion_ts_ms: int = 0
         self._last_motion_iso: str | None = None
 
+    def clear_active_events(self) -> None:
+        """Immediately clear all active AI/motion hold windows (e.g. when entering Privacy Mode)."""
+        self._event_until.clear()
+
     def schedule_config_refresh(self, delay_seconds: float = 0.0) -> None:
         """Schedule a config RID poll after delay_seconds (e.g. after cloud write propagation)."""
         target = time.monotonic() + max(0.0, delay_seconds)
@@ -949,29 +953,36 @@ class AqaraAppClient:
                     accepted_cmds,
                 )
         else:
-            video_mode = await self._write_first_accepted(
-                "14.125.85",
-                sleep_str,
-                ("view_write", "res_write_view", "res_write_simple"),
-                errors,
-                accepted_cmds,
-            )
-            if video_mode is None:
-                video_mode = await self._write_first_accepted(
+            # Fire both 14.125.85=1 and set_video=0 in parallel so hardware video & AI detection
+            # shut off immediately (2.136.32930 -> 0) without waiting for timed-sleep schedule.
+            tasks = [
+                self._write_first_accepted(
+                    "14.125.85",
+                    sleep_str,
+                    ("view_write", "res_write_view", "res_write_simple"),
+                    errors,
+                    accepted_cmds,
+                ),
+                self._write_first_accepted(
                     RID_PRIVACY_SET_VIDEO,
                     video_int,
                     ("res_write_simple",),
                     errors,
                     accepted_cmds,
+                ),
+            ]
+            results = await asyncio.gather(*tasks)
+            video_mode = results[-1]
+            if video_mode is None:
+                video_mode = await self._write_first_accepted(
+                    RID_PRIVACY_SET_VIDEO,
+                    video_str,
+                    ("res_write_simple", "res_write_view", "view_write"),
+                    errors,
+                    accepted_cmds,
                 )
-                if video_mode is None:
-                    video_mode = await self._write_first_accepted(
-                        RID_PRIVACY_SET_VIDEO,
-                        video_str,
-                        ("res_write_simple", "res_write_view", "view_write"),
-                        errors,
-                        accepted_cmds,
-                    )
+            if video_mode is None:
+                video_mode = results[0]
 
         if accepted_cmds:
             await asyncio.sleep(0.5)
@@ -1229,6 +1240,7 @@ class AqaraAppClient:
         val: Any,
         ts_raw: Any,
         now: float,
+        allow_trigger: bool = True,
     ) -> None:
         """Track edge-triggered AI/motion/sound pulses uniformly with a 30s hold window."""
         ts_ms = 0
@@ -1241,6 +1253,8 @@ class AqaraAppClient:
         fresh_edge = self._event_baseline_ready and ts_ms > prev_ts and ts_sec > 0
         if ts_ms > prev_ts:
             self._event_ts[kind] = ts_ms
+            if not allow_trigger:
+                return
             if (
                 ts_sec > 0
                 and kind in ("motion", "person", "pet", "package", "vehicle")
@@ -1255,14 +1269,17 @@ class AqaraAppClient:
                         self._event_until.get("motion", 0.0),
                         now + MOTION_HOLD_SECONDS,
                     )
-        elif _is_truthy_value(val) and (ts_ms == 0 or recent_ts):
+        elif allow_trigger and _is_truthy_value(val) and (ts_ms == 0 or recent_ts):
             self._event_until[kind] = now + MOTION_HOLD_SECONDS
             if ts_sec > 0 and not self._last_motion_iso:
                 self._last_motion_ts_ms = max(self._last_motion_ts_ms, ts_ms)
                 self._last_motion_iso = _format_local_timestamp(ts_sec)
 
     async def async_poll_device_resources(
-        self, *, include_config: bool | None = None
+        self,
+        *,
+        include_config: bool | None = None,
+        suppress_events: bool = False,
     ) -> dict[str, Any]:
         """Poll fast V3 AI traits every cycle and static config RIDs on a slower cadence."""
         now = time.monotonic()
@@ -1323,6 +1340,7 @@ class AqaraAppClient:
 
         sleep_rid_val: bool | None = None
         video_switch_val: bool | None = None
+        pending_rid_events: list[tuple[str, Any, Any]] = []
 
         if should_poll_config and (entries or named_map):
             if named_map.get(RID_PRIVACY_SET_VIDEO) is not None:
@@ -1359,11 +1377,11 @@ class AqaraAppClient:
                         self._led_rid = rid
                     snapshot["status_led"] = _is_truthy_value(val)
                 elif rid in RID_MOTION_LIST:
-                    self._update_event_window(kind="motion", val=val, ts_raw=ts, now=now)
+                    pending_rid_events.append(("motion", val, ts))
                 elif rid in RID_PERSON_LIST:
-                    self._update_event_window(kind="person", val=val, ts_raw=ts, now=now)
+                    pending_rid_events.append(("person", val, ts))
                 elif rid in RID_SOUND_LIST:
-                    self._update_event_window(kind="sound", val=val, ts_raw=ts, now=now)
+                    pending_rid_events.append(("sound", val, ts))
 
             snapshot["resources"] = resources_map
 
@@ -1375,6 +1393,7 @@ class AqaraAppClient:
             TRAIT_G100_VEHICLE: "vehicle",
         }
         trait_active: bool | None = None
+        pending_trait_events: list[tuple[str, Any, Any]] = []
         for trait in traits:
             path = str(trait.get("path") or "")
             val = trait.get("value")
@@ -1388,12 +1407,7 @@ class AqaraAppClient:
                 with suppress(TypeError, ValueError):
                     snapshot["wifi_rssi"] = int(float(val))
             elif path in trait_kind_map:
-                self._update_event_window(
-                    kind=trait_kind_map[path], val=val, ts_raw=ts, now=now
-                )
-
-        if traits:
-            self._event_baseline_ready = True
+                pending_trait_events.append((trait_kind_map[path], val, ts))
 
         # Unify real Privacy / Sleep status across fast CameraActiveStatus (2.136.32930)
         # and freshly polled sleep RIDs (14.125.85, set_video/14.74.85).
@@ -1401,6 +1415,24 @@ class AqaraAppClient:
             snapshot["privacy_sleep"] = True
         elif video_switch_val is True or trait_active is True or sleep_rid_val is False:
             snapshot["privacy_sleep"] = False
+
+        # Suppress delayed/shutdown AI events while camera is sleeping or in Privacy Mode,
+        # while still advancing stored timestamps so waking up later never fires stale alerts.
+        allow_trigger = not (suppress_events or snapshot["privacy_sleep"] is True)
+        if not allow_trigger:
+            self._event_until.clear()
+
+        for kind, val, ts in pending_rid_events:
+            self._update_event_window(
+                kind=kind, val=val, ts_raw=ts, now=now, allow_trigger=allow_trigger
+            )
+        for kind, val, ts in pending_trait_events:
+            self._update_event_window(
+                kind=kind, val=val, ts_raw=ts, now=now, allow_trigger=allow_trigger
+            )
+
+        if traits:
+            self._event_baseline_ready = True
 
         snapshot["motion_detected"] = now < self._event_until.get("motion", 0.0)
         snapshot["person_detected"] = now < self._event_until.get("person", 0.0)
