@@ -65,6 +65,7 @@ class AqaraG100LocalClient:
         self._last_mdns_probe: float = 0.0
         self._last_probe_ts: float = 0.0
         self._cached_probe: dict[str, Any] | None = None
+        self._rtsp_port_verified: bool = False
 
         self.gatekeeper = AqaraG100SingleConnGatekeeper(
             camera_ip=self.camera_ip,
@@ -153,8 +154,23 @@ class AqaraG100LocalClient:
                     await writer.wait_closed()
 
     async def async_probe_camera(self, *, force: bool = False) -> dict[str, Any]:
-        """Probe camera RTSP (8554), audio P2P (54324), and local mDNS with caching."""
+        """Probe camera reachability safely without hammering RTSP port 8554.
+
+        Repeated empty TCP connect/close probes on port 8554 can stall the G100's
+        embedded single-connection RTSP daemon over time. We probe 8554 once at
+        startup (or when Talkback 54324 is down) and use Talkback port 54324 for
+        periodic LAN reachability/latency checks, skipping probes while streaming.
+        """
         now = time.monotonic()
+        telemetry = self.gatekeeper.get_telemetry()
+        if telemetry.is_transmitting or telemetry.active_connections > 0:
+            self._rtsp_port_verified = True
+            if self._cached_probe is not None:
+                cached = dict(self._cached_probe)
+                cached["online"] = True
+                cached["rtsp_port_open"] = True
+                return cached
+
         if (
             not force
             and self._cached_probe is not None
@@ -163,25 +179,34 @@ class AqaraG100LocalClient:
         ):
             return dict(self._cached_probe)
 
-        if (
-            not force
-            and self._cached_probe is not None
-            and self.gatekeeper.get_telemetry().is_transmitting
-            and (now - self._last_probe_ts) < (TCP_PROBE_INTERVAL_SECONDS * 2.0)
-        ):
-            cached = dict(self._cached_probe)
-            cached["online"] = True
-            cached["rtsp_port_open"] = True
-            return cached
+        talkback_task = self.async_probe_tcp_port(DEFAULT_TALKBACK_TCP_PORT)
+        mdns_task = self.async_refresh_mdns_metadata(force=False)
 
-        (rtsp_open, rtsp_latency), (talkback_open, talkback_latency), _ = (
-            await asyncio.gather(
-                self.async_probe_tcp_port(self.rtsp_port),
-                self.async_probe_tcp_port(DEFAULT_TALKBACK_TCP_PORT),
-                self.async_refresh_mdns_metadata(force=False),
+        if force or not self._rtsp_port_verified:
+            (rtsp_open, rtsp_latency), (talkback_open, talkback_latency), _ = (
+                await asyncio.gather(
+                    self.async_probe_tcp_port(self.rtsp_port),
+                    talkback_task,
+                    mdns_task,
+                )
             )
-        )
-        latency = rtsp_latency if rtsp_latency is not None else talkback_latency
+            if rtsp_open:
+                self._rtsp_port_verified = True
+        else:
+            (talkback_open, talkback_latency), _ = await asyncio.gather(
+                talkback_task,
+                mdns_task,
+            )
+            if talkback_open:
+                rtsp_open = True
+                rtsp_latency = None
+            else:
+                # Only fall back to probing 8554 if Talkback 54324 did not answer.
+                rtsp_open, rtsp_latency = await self.async_probe_tcp_port(self.rtsp_port)
+                if not rtsp_open:
+                    self._rtsp_port_verified = False
+
+        latency = talkback_latency if talkback_latency is not None else rtsp_latency
         result = {
             "online": rtsp_open or talkback_open,
             "rtsp_port_open": rtsp_open,

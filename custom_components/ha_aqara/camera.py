@@ -247,7 +247,10 @@ class AqaraG100Camera(AqaraG100Entity, Camera):
                 local_url,
                 width=width,
                 height=height,
-                extra_cmd="-rtsp_transport tcp",
+                extra_cmd=(
+                    "-rtsp_transport tcp -fflags nobuffer -flags low_delay "
+                    "-analyzeduration 1500000 -probesize 1000000"
+                ),
             )
             if frame:
                 self._last_snapshot = frame

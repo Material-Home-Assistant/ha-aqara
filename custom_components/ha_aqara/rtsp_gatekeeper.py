@@ -16,15 +16,30 @@ from .const import DEFAULT_RTSP_PORT, MAX_CAMERA_CONNECTIONS
 
 _LOGGER = logging.getLogger(__name__)
 _RELAY_CHUNK_SIZE = 65536
+_UPSTREAM_HANDSHAKE_TIMEOUT = 8.0
+_UPSTREAM_STREAM_TIMEOUT = 10.0
+_STALE_UPSTREAM_SECONDS = 4.5
 _CSEQ_RE = re.compile(rb"CSeq:\s*(\d+)", re.IGNORECASE)
 
 
-def _enable_tcp_nodelay(writer: asyncio.StreamWriter) -> None:
-    """Disable Nagle buffering on a stream socket for minimum video latency."""
+def _configure_stream_socket(writer: asyncio.StreamWriter) -> None:
+    """Enable TCP_NODELAY and SO_KEEPALIVE for low latency and dead-peer detection."""
     sock = writer.get_extra_info("socket")
-    if sock is not None:
-        with suppress(OSError):
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    if sock is None:
+        return
+    with suppress(OSError):
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    with suppress(OSError):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    for opt_name, value in (
+        ("TCP_KEEPIDLE", 10),
+        ("TCP_KEEPINTVL", 5),
+        ("TCP_KEEPCNT", 3),
+    ):
+        opt = getattr(socket, opt_name, None)
+        if opt is not None:
+            with suppress(OSError):
+                sock.setsockopt(socket.IPPROTO_TCP, opt, value)
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +96,7 @@ class AqaraG100SingleConnGatekeeper:
         self._bytes_received = 0
         self._is_transmitting = False
         self._bitrate_kbps = 0.0
+        self._connected_ts = 0.0
         self._last_activity_ts = 0.0
         self._last_upstream_ts = 0.0
         self._rate_window_start = 0.0
@@ -224,6 +240,8 @@ class AqaraG100SingleConnGatekeeper:
         self._active_connections = 0
         self._is_transmitting = False
         self._bitrate_kbps = 0.0
+        self._connected_ts = 0.0
+        self._last_upstream_ts = 0.0
         self._rate_window_bytes = 0
         self._last_telemetry_push_ts = 0.0
         return had_active
@@ -253,13 +271,35 @@ class AqaraG100SingleConnGatekeeper:
             await down_writer.wait_closed()
         self._notify_state_change()
 
+    def _is_active_session_stale_locked(self, now: float) -> bool:
+        """Return True if the active upstream session is dead, silent, or stalled."""
+        if (
+            self._active_upstream_writer is None
+            or self._active_upstream_writer.is_closing()
+            or self._active_downstream_writer is None
+            or self._active_downstream_writer.is_closing()
+        ):
+            return True
+        if self._last_upstream_ts > 0.0:
+            return (now - self._last_upstream_ts) > _STALE_UPSTREAM_SECONDS
+        if self._connected_ts > 0.0:
+            return (now - self._connected_ts) > min(self.stale_timeout, 6.0)
+        return (now - self._last_activity_ts) > self.stale_timeout
+
     async def _handle_client(
         self,
         down_reader: asyncio.StreamReader,
         down_writer: asyncio.StreamWriter,
     ) -> None:
         """Handle an incoming local RTSP client under strict 1-connection limit."""
-        _enable_tcp_nodelay(down_writer)
+        _configure_stream_socket(down_writer)
+
+        # If a previous connection is in the middle of handshaking/closing (e.g. fast
+        # Wi-Fi -> 4G reconnect or player reload), wait briefly before deciding.
+        for _ in range(6):
+            if not self._connecting:
+                break
+            await asyncio.sleep(0.1)
 
         reject_status: bytes | None = None
         async with self._lock:
@@ -269,14 +309,9 @@ class AqaraG100SingleConnGatekeeper:
                 reject_status = b"RTSP/1.0 503 Service Unavailable"
             elif self._active_connections >= self.max_connections:
                 now = time.monotonic()
-                upstream_closing = (
-                    self._active_upstream_writer is None
-                    or self._active_upstream_writer.is_closing()
-                )
-                stale = (now - self._last_activity_ts) > self.stale_timeout
-                if upstream_closing or stale:
+                if self._is_active_session_stale_locked(now):
                     _LOGGER.debug(
-                        "Replacing stale upstream connection to %s:%s",
+                        "Replacing stale/silent upstream connection to %s:%s",
                         self.camera_ip,
                         self.rtsp_port,
                     )
@@ -324,11 +359,12 @@ class AqaraG100SingleConnGatekeeper:
             if self._privacy_mode or not self.is_running:
                 aborted_by_privacy = True
             else:
-                _enable_tcp_nodelay(up_writer)
+                _configure_stream_socket(up_writer)
                 now = time.monotonic()
                 self._active_connections = 1
                 self._active_upstream_writer = up_writer
                 self._active_downstream_writer = down_writer
+                self._connected_ts = now
                 self._last_activity_ts = now
                 self._last_upstream_ts = 0.0
                 self._rate_window_start = now
@@ -376,7 +412,27 @@ class AqaraG100SingleConnGatekeeper:
         ) -> None:
             session_bytes = 0
             while True:
-                data = await src.read(_RELAY_CHUNK_SIZE)
+                if count_upstream:
+                    read_timeout = (
+                        _UPSTREAM_STREAM_TIMEOUT
+                        if self._is_transmitting
+                        else _UPSTREAM_HANDSHAKE_TIMEOUT
+                    )
+                    try:
+                        data = await asyncio.wait_for(
+                            src.read(_RELAY_CHUNK_SIZE),
+                            timeout=read_timeout,
+                        )
+                    except TimeoutError:
+                        _LOGGER.warning(
+                            "Upstream RTSP stalled for %.1fs on %s:%s; closing session",
+                            read_timeout,
+                            self.camera_ip,
+                            self.rtsp_port,
+                        )
+                        break
+                else:
+                    data = await src.read(_RELAY_CHUNK_SIZE)
                 if not data:
                     break
                 dst.write(data)
