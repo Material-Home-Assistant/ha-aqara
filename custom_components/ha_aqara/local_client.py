@@ -305,6 +305,7 @@ class AqaraG100LocalClient:
         *,
         include_config: bool | None = None,
         suppress_events: bool = False,
+        ignore_cloud_sleep: bool = False,
     ) -> dict[str, Any]:
         """Poll sleep, status LED, spotlight, config resources, and AI/motion sensors."""
         if not self.aqara_app.is_configured:
@@ -314,6 +315,7 @@ class AqaraG100LocalClient:
             return await self.aqara_app.async_poll_device_resources(
                 include_config=include_config,
                 suppress_events=suppress_events,
+                ignore_cloud_sleep=ignore_cloud_sleep,
             )
         except AqaraAppError as err:
             _LOGGER.warning("Aqara App poll error for %s: %s", self.camera_ip, err)

@@ -133,6 +133,7 @@ class AqaraG100DataUpdateCoordinator(DataUpdateCoordinator[AqaraG100State]):
             self.stream_engine = DEFAULT_STREAM_ENGINE
 
         self.client.gatekeeper.set_on_state_change(self._handle_gatekeeper_push)
+        self.client.gatekeeper.set_on_stream_stalled(self._handle_gatekeeper_stalled)
 
     def register_stream_stop_callback(
         self, callback: Callable[[], Awaitable[None]]
@@ -240,6 +241,14 @@ class AqaraG100DataUpdateCoordinator(DataUpdateCoordinator[AqaraG100State]):
         )
         self.hass.loop.call_soon_threadsafe(self.async_set_updated_data, updated)
 
+    def _handle_gatekeeper_stalled(self) -> None:
+        """Stop HA's PyAV stream worker when the gatekeeper detects a frozen feed."""
+
+        def _schedule() -> None:
+            self.hass.async_create_task(self._async_stop_ha_streams())
+
+        self.hass.loop.call_soon_threadsafe(_schedule)
+
     def _compute_stream_status(self, *, online: bool, is_transmitting: bool) -> str:
         """Determine unified stream status string."""
         if self.privacy_mode:
@@ -306,9 +315,13 @@ class AqaraG100DataUpdateCoordinator(DataUpdateCoordinator[AqaraG100State]):
 
     async def _async_update_data(self) -> AqaraG100State:
         """Poll local TCP ports, gatekeeper telemetry, and Aqara App sensors."""
+        now_pre = time.monotonic()
         probe = await self.client.async_probe_camera()
         app_state = await self.client.async_poll_aqara_app(
-            suppress_events=self.privacy_mode
+            suppress_events=self.privacy_mode,
+            ignore_cloud_sleep=(
+                not self.privacy_mode and now_pre < self._privacy_override_until
+            ),
         )
         telemetry = self.client.gatekeeper.get_telemetry()
         online = bool(probe["online"])

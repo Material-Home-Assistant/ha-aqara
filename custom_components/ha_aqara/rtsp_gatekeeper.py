@@ -18,6 +18,8 @@ _LOGGER = logging.getLogger(__name__)
 _RELAY_CHUNK_SIZE = 65536
 _UPSTREAM_HANDSHAKE_TIMEOUT = 8.0
 _UPSTREAM_STREAM_TIMEOUT = 10.0
+_MEDIA_STALL_TIMEOUT = 12.0
+_MIN_MEDIA_BYTES_PER_SEC = 1024
 _STALE_UPSTREAM_SECONDS = 4.5
 _CSEQ_RE = re.compile(rb"CSeq:\s*(\d+)", re.IGNORECASE)
 
@@ -75,6 +77,7 @@ class AqaraG100SingleConnGatekeeper:
         max_connections: int = MAX_CAMERA_CONNECTIONS,
         stale_timeout: float = 8.0,
         on_state_change: Callable[[], None] | None = None,
+        on_stream_stalled: Callable[[], None] | None = None,
     ) -> None:
         """Initialize the gatekeeper."""
         self.camera_ip = camera_ip.strip()
@@ -84,6 +87,7 @@ class AqaraG100SingleConnGatekeeper:
         self.max_connections = max(1, max_connections)
         self.stale_timeout = stale_timeout
         self._on_state_change = on_state_change
+        self._on_stream_stalled = on_stream_stalled
 
         self._server: asyncio.AbstractServer | None = None
         self.listen_port: int = 0
@@ -99,6 +103,7 @@ class AqaraG100SingleConnGatekeeper:
         self._connected_ts = 0.0
         self._last_activity_ts = 0.0
         self._last_upstream_ts = 0.0
+        self._last_media_ts = 0.0
         self._rate_window_start = 0.0
         self._rate_window_bytes = 0
         self._last_telemetry_push_ts = 0.0
@@ -114,6 +119,10 @@ class AqaraG100SingleConnGatekeeper:
     def set_on_state_change(self, callback: Callable[[], None] | None) -> None:
         """Register or replace state-change callback."""
         self._on_state_change = callback
+
+    def set_on_stream_stalled(self, callback: Callable[[], None] | None) -> None:
+        """Register callback invoked when an active upstream video feed stalls."""
+        self._on_stream_stalled = callback
 
     def update_target(
         self,
@@ -156,7 +165,8 @@ class AqaraG100SingleConnGatekeeper:
         transmitting_now = (
             active_now > 0
             and self._is_transmitting
-            and (now - self._last_upstream_ts) < 5.0
+            and self._last_media_ts > 0.0
+            and (now - self._last_media_ts) < 5.0
         )
         bitrate = self._bitrate_kbps if transmitting_now else 0.0
         return GatekeeperTelemetry(
@@ -175,6 +185,12 @@ class AqaraG100SingleConnGatekeeper:
         if self._on_state_change is not None:
             with suppress(Exception):
                 self._on_state_change()
+
+    def _notify_stream_stalled(self) -> None:
+        """Notify coordinator when an upstream RTSP video feed stalls."""
+        if self._on_stream_stalled is not None:
+            with suppress(Exception):
+                self._on_stream_stalled()
 
     async def async_start(self) -> int:
         """Start the local gatekeeper server on 127.0.0.1 and return its port."""
@@ -242,6 +258,7 @@ class AqaraG100SingleConnGatekeeper:
         self._bitrate_kbps = 0.0
         self._connected_ts = 0.0
         self._last_upstream_ts = 0.0
+        self._last_media_ts = 0.0
         self._rate_window_bytes = 0
         self._last_telemetry_push_ts = 0.0
         return had_active
@@ -280,6 +297,8 @@ class AqaraG100SingleConnGatekeeper:
             or self._active_downstream_writer.is_closing()
         ):
             return True
+        if self._is_transmitting and self._last_media_ts > 0.0:
+            return (now - self._last_media_ts) > _STALE_UPSTREAM_SECONDS
         if self._last_upstream_ts > 0.0:
             return (now - self._last_upstream_ts) > _STALE_UPSTREAM_SECONDS
         if self._connected_ts > 0.0:
@@ -367,6 +386,7 @@ class AqaraG100SingleConnGatekeeper:
                 self._connected_ts = now
                 self._last_activity_ts = now
                 self._last_upstream_ts = 0.0
+                self._last_media_ts = 0.0
                 self._rate_window_start = now
                 self._rate_window_bytes = 0
                 self._is_transmitting = False
@@ -383,8 +403,9 @@ class AqaraG100SingleConnGatekeeper:
 
         self._notify_state_change()
 
+        stalled = False
         try:
-            await self._relay_bidirectional(
+            stalled = await self._relay_bidirectional(
                 down_reader, down_writer, up_reader, up_writer
             )
         finally:
@@ -394,6 +415,8 @@ class AqaraG100SingleConnGatekeeper:
                     cleaned = await self._async_close_active_locked()
             if cleaned:
                 self._notify_state_change()
+            if stalled:
+                self._notify_stream_stalled()
 
     async def _relay_bidirectional(
         self,
@@ -401,8 +424,12 @@ class AqaraG100SingleConnGatekeeper:
         down_writer: asyncio.StreamWriter,
         up_reader: asyncio.StreamReader,
         up_writer: asyncio.StreamWriter,
-    ) -> None:
-        """Forward bytes in both directions until either side closes."""
+    ) -> bool:
+        """Forward bytes in both directions until either side closes.
+
+        Returns True if the session ended due to an upstream video stall/timeout.
+        """
+        stalled = False
 
         async def _pump(
             src: asyncio.StreamReader,
@@ -410,6 +437,7 @@ class AqaraG100SingleConnGatekeeper:
             *,
             count_upstream: bool,
         ) -> None:
+            nonlocal stalled
             session_bytes = 0
             while True:
                 if count_upstream:
@@ -424,6 +452,7 @@ class AqaraG100SingleConnGatekeeper:
                             timeout=read_timeout,
                         )
                     except TimeoutError:
+                        stalled = True
                         _LOGGER.warning(
                             "Upstream RTSP stalled for %.1fs on %s:%s; closing session",
                             read_timeout,
@@ -442,21 +471,50 @@ class AqaraG100SingleConnGatekeeper:
                 self._last_activity_ts = now
                 if count_upstream:
                     self._last_upstream_ts = now
-                    session_bytes += len(data)
-                    self._bytes_received += len(data)
-                    self._rate_window_bytes += len(data)
+                    chunk_len = len(data)
+                    session_bytes += chunk_len
+                    self._bytes_received += chunk_len
+                    self._rate_window_bytes += chunk_len
                     was_transmitting = self._is_transmitting
-                    if session_bytes >= 8192 or data.lstrip().startswith(b"$"):
+                    # Real H.264/RTP media frames are never ASCII RTSP/1.0 keepalive
+                    # replies; track media freshness separately so frozen video with
+                    # active keepalives is still detected and reset.
+                    is_rtsp_ctrl = data.startswith(b"RTSP/")
+                    is_media_chunk = not is_rtsp_ctrl and (
+                        chunk_len >= 256
+                        or (chunk_len >= 64 and data.lstrip().startswith(b"$"))
+                    )
+                    if is_media_chunk:
+                        self._last_media_ts = now
+                    if session_bytes >= 8192 or (is_media_chunk and session_bytes >= 2048):
                         self._is_transmitting = True
+                        if self._last_media_ts == 0.0:
+                            self._last_media_ts = now
                     elapsed = now - self._rate_window_start
                     rate_updated = False
                     if elapsed >= 1.0:
-                        self._bitrate_kbps = (
-                            self._rate_window_bytes * 8.0 / 1000.0
-                        ) / elapsed
+                        bytes_per_sec = self._rate_window_bytes / elapsed
+                        self._bitrate_kbps = bytes_per_sec * 8.0 / 1000.0
+                        if bytes_per_sec >= _MIN_MEDIA_BYTES_PER_SEC:
+                            self._last_media_ts = now
                         self._rate_window_start = now
                         self._rate_window_bytes = 0
                         rate_updated = True
+                    if (
+                        self._is_transmitting
+                        and self._last_media_ts > 0.0
+                        and (now - self._last_media_ts) >= _MEDIA_STALL_TIMEOUT
+                    ):
+                        stalled = True
+                        _LOGGER.warning(
+                            "Upstream RTSP video frozen (no media frames for %.1fs, "
+                            "bitrate=%.1f kbps) on %s:%s; resetting session",
+                            now - self._last_media_ts,
+                            self._bitrate_kbps,
+                            self.camera_ip,
+                            self.rtsp_port,
+                        )
+                        break
                     if self._is_transmitting and not was_transmitting:
                         self._last_telemetry_push_ts = now
                         self._notify_state_change()
@@ -491,3 +549,4 @@ class AqaraG100SingleConnGatekeeper:
                 task.cancel()
                 with suppress(asyncio.CancelledError, Exception):
                     await task
+        return stalled

@@ -6,6 +6,7 @@ from contextlib import suppress
 from dataclasses import replace
 import logging
 import struct
+import time
 import zlib
 from typing import Any
 
@@ -55,6 +56,8 @@ def _build_solid_png(width: int, height: int, rgb: tuple[int, int, int]) -> byte
 
 _PRIVACY_PNG = _build_solid_png(320, 180, (16, 18, 24))
 _IDLE_PNG = _build_solid_png(320, 180, (24, 32, 42))
+_IDLE_SNAPSHOT_TTL_SECONDS = 90.0
+_LIVE_SNAPSHOT_MIN_INTERVAL_SECONDS = 8.0
 
 
 async def async_setup_entry(
@@ -82,6 +85,7 @@ class AqaraG100Camera(AqaraG100Entity, Camera):
         # gatekeeper connection (zero UDP leaks, instant disconnect, low latency).
         self.stream_options["rtsp_transport"] = "tcp"
         self._last_snapshot: bytes | None = None
+        self._last_snapshot_ts: float = 0.0
 
     async def async_added_to_hass(self) -> None:
         """Register stream worker stop and provider refresh hooks."""
@@ -140,6 +144,8 @@ class AqaraG100Camera(AqaraG100Entity, Camera):
             with suppress(Exception):
                 await self.stream.stop()
             self.stream = None
+        self._last_snapshot = None
+        self._last_snapshot_ts = 0.0
 
     @property
     def available(self) -> bool:
@@ -200,44 +206,72 @@ class AqaraG100Camera(AqaraG100Entity, Camera):
     async def async_camera_image(
         self, width: int | None = None, height: int | None = None
     ) -> bytes | None:
-        """Return a still frame without opening a second connection to the G100."""
+        """Return a still frame without serving frozen hours-old images."""
         data = self.coordinator.data
         privacy_active = data.privacy_mode if data else self.coordinator.privacy_mode
         if privacy_active:
+            self._last_snapshot = None
+            self._last_snapshot_ts = 0.0
             return _PRIVACY_PNG
 
-        # 1. If HA's single live stream worker is already running, grab the frame
-        # directly from memory/PyAV without opening another RTSP connection.
-        if (
-            self.stream is not None
-            and getattr(self.stream, "available", False)
-            and hasattr(self.stream, "async_get_image")
-        ):
-            with suppress(Exception):
-                image = await self.stream.async_get_image(width=width, height=height)
-                if image:
-                    self._last_snapshot = image
-                    return image
+        now = time.monotonic()
+        telemetry = self.coordinator.client.gatekeeper.get_telemetry()
+        fresh_cached = (
+            self._last_snapshot
+            if (
+                self._last_snapshot is not None
+                and (now - self._last_snapshot_ts) <= _IDLE_SNAPSHOT_TTL_SECONDS
+            )
+            else None
+        )
+
+        # 1. If HA's single live stream worker is actively receiving fresh video,
+        # grab the frame directly from PyAV memory without opening a 2nd connection.
+        # If the worker exists but the gatekeeper reports no live video frames, stop
+        # the zombie worker so HA never serves a frozen keyframe from hours ago.
+        if self.stream is not None:
+            if (
+                telemetry.is_transmitting
+                and getattr(self.stream, "available", False)
+                and hasattr(self.stream, "async_get_image")
+            ):
+                with suppress(Exception):
+                    image = await self.stream.async_get_image(
+                        width=width, height=height
+                    )
+                    if image:
+                        self._last_snapshot = image
+                        self._last_snapshot_ts = now
+                        return image
+            elif not telemetry.is_transmitting and telemetry.active_connections == 0:
+                await self._async_stop_stream_worker()
 
         idle_guard = (
             data.idle_transmission_guard
             if data
             else self.coordinator.idle_transmission_guard
         )
-        is_transmitting = data.is_transmitting if data else False
 
         # 2. When Idle Transmission Guard is active and no viewer is streaming,
-        # never wake the G100 RTSP encoder for background dashboard polling.
-        if idle_guard and not is_transmitting:
-            return self._last_snapshot or _IDLE_PNG
+        # never wake the G100 RTSP encoder for background dashboard polling,
+        # and expire cached snapshots after 90s so stale hours-old images never appear.
+        if idle_guard and not telemetry.is_transmitting:
+            return fresh_cached or _IDLE_PNG
 
-        # 3. If another consumer holds the single camera slot, avoid spawning a
-        # competing ffmpeg process.
-        telemetry = self.coordinator.client.gatekeeper.get_telemetry()
+        # 3. If another consumer (e.g. WebRTC/go2rtc) holds the single camera slot,
+        # avoid spawning a competing ffmpeg process.
         if telemetry.active_connections >= MAX_CAMERA_CONNECTIONS:
-            return self._last_snapshot or _IDLE_PNG
+            return fresh_cached or _IDLE_PNG
 
-        # 4. Otherwise capture one frame through the built-in gatekeeper.
+        # 4. Rate-limit on-demand standby snapshots when idle guard is disabled so
+        # rapid dashboard refreshes do not hammer the G100 RTSP server.
+        if (
+            self._last_snapshot is not None
+            and (now - self._last_snapshot_ts) < _LIVE_SNAPSHOT_MIN_INTERVAL_SECONDS
+        ):
+            return self._last_snapshot
+
+        # 5. Capture a fresh frame through the built-in gatekeeper.
         local_url = self.coordinator.client.gatekeeper.local_rtsp_url(
             self.coordinator.active_channel
         )
@@ -254,9 +288,10 @@ class AqaraG100Camera(AqaraG100Entity, Camera):
             )
             if frame:
                 self._last_snapshot = frame
+                self._last_snapshot_ts = now
                 return frame
 
-        return self._last_snapshot or _IDLE_PNG
+        return fresh_cached or _IDLE_PNG
 
     async def stream_source(self) -> str | None:
         """Return the built-in single-connection gatekeeper RTSP URL."""

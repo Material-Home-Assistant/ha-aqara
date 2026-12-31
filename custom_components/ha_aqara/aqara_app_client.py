@@ -1254,6 +1254,11 @@ class AqaraAppClient:
         if ts_ms > prev_ts:
             self._event_ts[kind] = ts_ms
             if not allow_trigger:
+                _LOGGER.debug(
+                    "Absorbed %s event ts=%s while camera sleeping/privacy active",
+                    kind,
+                    ts_ms,
+                )
                 return
             if (
                 ts_sec > 0
@@ -1263,6 +1268,14 @@ class AqaraAppClient:
                 self._last_motion_ts_ms = ts_ms
                 self._last_motion_iso = _format_local_timestamp(ts_sec)
             if recent_ts or fresh_edge:
+                _LOGGER.debug(
+                    "Triggered %s event for %ss (ts=%s, recent=%s, fresh_edge=%s)",
+                    kind,
+                    MOTION_HOLD_SECONDS,
+                    ts_ms,
+                    recent_ts,
+                    fresh_edge,
+                )
                 self._event_until[kind] = now + MOTION_HOLD_SECONDS
                 if kind in ("person", "pet", "package", "vehicle"):
                     self._event_until["motion"] = max(
@@ -1280,6 +1293,7 @@ class AqaraAppClient:
         *,
         include_config: bool | None = None,
         suppress_events: bool = False,
+        ignore_cloud_sleep: bool = False,
     ) -> dict[str, Any]:
         """Poll fast V3 AI traits every cycle and static config RIDs on a slower cadence."""
         now = time.monotonic()
@@ -1418,7 +1432,10 @@ class AqaraAppClient:
 
         # Suppress delayed/shutdown AI events while camera is sleeping or in Privacy Mode,
         # while still advancing stored timestamps so waking up later never fires stale alerts.
-        allow_trigger = not (suppress_events or snapshot["privacy_sleep"] is True)
+        # During the brief post-wake override window (ignore_cloud_sleep=True), never let a
+        # stale cloud sleep flag swallow an immediate person/motion detection right after wake.
+        cloud_sleeping = snapshot["privacy_sleep"] is True and not ignore_cloud_sleep
+        allow_trigger = not (suppress_events or cloud_sleeping)
         if not allow_trigger:
             self._event_until.clear()
 
