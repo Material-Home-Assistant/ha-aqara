@@ -137,7 +137,7 @@ When you provide your Aqara Home credentials (region `EU`, `USA`, `CN`, `RU`, or
 
 ### 🎥 Camera (`camera`)
 
-**Primary Camera Entity (`Aqara G100`)**: serves the selected RTSP stream (`ch1` `2304x1296`, `ch2` `640x360`, or `ch3`) through the single connection gatekeeper, using either HA HLS (`stream`) or HA built-in WebRTC (`go2rtc`) according to `Live Stream Engine`. Extra state attributes expose `active_channel`, `stream_engine`, `webrtc_provider_available`, `privacy_mode`, `idle_transmission_guard`, `active_connections`, `max_connections` (`1`), `blocked_connections`, `bitrate_kbps`, and `gatekeeper_port`.
+**Primary Camera Entity (`Aqara G100`)**: serves the selected RTSP stream (`ch1` `2304x1296`, `ch2` `640x360`, or `ch3`) through the single connection gatekeeper, using either HA HLS (`stream`) or HA built-in WebRTC (`go2rtc`) according to `Live Stream Engine`. Extra state attributes expose `active_channel`, `stream_engine`, `webrtc_provider_available`, `privacy_mode`, `idle_transmission_guard`, `active_connections`, `max_connections` (`3`), `blocked_connections`, `bitrate_kbps`, and `gatekeeper_port`.
 
 ### 🎛️ Switches (`switch`)
 
@@ -393,7 +393,7 @@ All AI and motion event binary sensors hold their active state for `30 seconds` 
     <tr>
       <td><code>Active Camera Connections</code></td>
       <td>Diagnostic</td>
-      <td>Open RTSP connections to the camera (<code>0</code> or <code>1</code>, hard limit <code>1</code>)</td>
+      <td>Open RTSP connections to the camera (<code>0</code> to <code>3</code>, hard limit <code>3</code> with automatic oldest-session eviction)</td>
     </tr>
     <tr>
       <td><code>Live Bitrate</code></td>

@@ -80,9 +80,10 @@ class AqaraG100SingleConnGatekeeper:
     """Local TCP/RTSP gatekeeper bounding camera connections safely.
 
     All Home Assistant video/snapshot requests connect to 127.0.0.1:<listen_port>.
-    Strictly bounds upstream TCP sockets to ``max_connections`` (default 1), automatically
-    preempting an older session when a new viewer connects (after a 3s anti-thrash window),
-    with TCP_NODELAY, frozen-video recovery, live telemetry, and instant Privacy cut.
+    Bounds upstream TCP sockets to ``max_connections`` (default 3: 1 connection in
+    normal viewing, with headroom for go2rtc WebRTC + HLS stream + Telegram snapshots,
+    automatically closing the oldest session when all slots are full), with TCP_NODELAY,
+    frozen-video recovery, live telemetry, and instant Privacy cut.
     """
 
     def __init__(
@@ -356,9 +357,6 @@ class AqaraG100SingleConnGatekeeper:
                     await self._async_close_session_locked(sid)
 
                 if (len(self._sessions) + self._pending_connects) >= self.max_connections:
-                    # Preempt the oldest active session once it is past the 3s
-                    # anti-thrash grace window so a new viewer/reconnect takes over
-                    # cleanly while keeping strictly 1 connection to the G100.
                     oldest = min(
                         self._sessions.values(),
                         key=lambda s: s.connected_ts,
@@ -366,14 +364,14 @@ class AqaraG100SingleConnGatekeeper:
                     )
                     if (
                         oldest is not None
-                        and self._pending_connects == 0
                         and (now - oldest.connected_ts) >= _PREEMPT_MIN_AGE_SECONDS
                     ):
                         _LOGGER.debug(
-                            "Preempting previous RTSP session #%s for incoming viewer on %s:%s",
+                            "Closing oldest RTSP session #%s to make room on %s:%s (limit=%s)",
                             oldest.session_id,
                             self.camera_ip,
                             self.rtsp_port,
+                            self.max_connections,
                         )
                         await self._async_close_session_locked(oldest.session_id)
 
