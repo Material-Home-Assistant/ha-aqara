@@ -427,7 +427,7 @@ All AI and motion event binary sensors hold their active state for `30 seconds` 
 
 1. **Configuration Selectors (`select`)**:
    1. `Stream Channel`: `ch1` (2K High `2304x1296`, available only when Apple HomeKit is disabled on the camera; with HomeKit enabled the G100 drops to `1080p`), `ch2` (Medium `640x360`), `ch3` (Low)
-   2. `Live Stream Engine`: `Auto (HA Default)`, `HLS / Stream (TCP)`, or `WebRTC (HA Built-in go2rtc)`
+   2. `Live Stream Engine`: `HLS / Stream (Default — Wi-Fi + 5G)` or `WebRTC (go2rtc — Low Latency LAN)`
    3. `Night Vision` (`14.73.85`): `Auto` (`2`), `Always On (IR)` (`1`), `Always Off` (`0`), `Spotlight Color` (`3`)
    4. `Motion Sensitivity` (`14.104.85`): `Low`, `Medium`, `High`
    5. `Person Sensitivity` (`14.136.85`): `Low`, `Medium`, `High`

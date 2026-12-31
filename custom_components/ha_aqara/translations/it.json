@@ -274,8 +274,7 @@
       "stream_engine": {
         "name": "Motore Streaming Live",
         "state": {
-          "auto": "Auto (Priorità HLS — Wi-Fi + 5G)",
-          "hls": "HLS / Stream (TCP)",
+          "hls": "HLS / Stream (Predefinito — Wi-Fi + 5G)",
           "webrtc": "WebRTC (go2rtc — Bassa latenza LAN)"
         }
       },

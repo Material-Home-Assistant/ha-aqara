@@ -47,15 +47,13 @@ CHANNEL_OPTIONS: dict[str, str] = {
 
 # Frontend stream engine options
 CONF_STREAM_ENGINE = "stream_engine"
-STREAM_ENGINE_AUTO = "auto"
 STREAM_ENGINE_HLS = "hls"
 STREAM_ENGINE_WEBRTC = "webrtc"
 STREAM_ENGINE_OPTIONS: tuple[str, ...] = (
-    STREAM_ENGINE_AUTO,
     STREAM_ENGINE_HLS,
     STREAM_ENGINE_WEBRTC,
 )
-DEFAULT_STREAM_ENGINE = STREAM_ENGINE_AUTO
+DEFAULT_STREAM_ENGINE = STREAM_ENGINE_HLS
 
 # Config & Option keys
 CONF_CAMERA_IP = "camera_ip"

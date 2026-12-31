@@ -128,8 +128,8 @@ class AqaraG100Camera(AqaraG100Entity, Camera):
         if engine == STREAM_ENGINE_WEBRTC and StreamType.WEB_RTC in stream_types:
             new_types = {StreamType.WEB_RTC}
         else:
-            # Both Auto and HLS prioritize shared single-connection HLS so Wi-Fi PC,
-            # 5G mobile, and Telegram snapshots share 1 upstream connection cleanly.
+            # Default HLS mode shares 1 single upstream connection cleanly across
+            # Wi-Fi PC, 5G mobile, and Telegram snapshots without ICE timeouts.
             new_types = {StreamType.HLS}
 
         try:

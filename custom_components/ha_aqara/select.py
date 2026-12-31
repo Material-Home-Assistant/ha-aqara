@@ -137,7 +137,7 @@ class AqaraG100ChannelSelect(AqaraG100Entity, SelectEntity):
 
 
 class AqaraG100EngineSelect(AqaraG100Entity, SelectEntity):
-    """Select entity to choose between Auto, HLS (TCP), and HA built-in WebRTC."""
+    """Select entity to choose between HLS (TCP) and HA built-in WebRTC."""
 
     _attr_translation_key = "stream_engine"
     _attr_icon = "mdi:video-input-antenna"
