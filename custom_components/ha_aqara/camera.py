@@ -112,24 +112,34 @@ class AqaraG100Camera(AqaraG100Entity, Camera):
         if self.hass is not None:
             self.async_write_ha_state()
 
+    async def _async_get_supported_webrtc_provider(
+        self, *args: Any, **kwargs: Any
+    ) -> Any:
+        """Unbind go2rtc completely when HLS-only mode is selected."""
+        if self.coordinator.stream_engine != STREAM_ENGINE_WEBRTC:
+            return None
+        sup_fn = getattr(super(), "_async_get_supported_webrtc_provider", None)
+        if sup_fn is None:
+            return None
+        return await sup_fn(*args, **kwargs)
+
     @property
     def camera_capabilities(self) -> Any:
-        """Expose HLS or HA built-in WebRTC (go2rtc) based on user engine selection."""
+        """Expose HLS-only or WebRTC-with-HLS-fallback based on user engine selection."""
         caps = super().camera_capabilities
         if CameraCapabilities is None or StreamType is None:
             return caps
 
-        engine = (
-            self.coordinator.data.stream_engine
-            if self.coordinator.data is not None
-            else self.coordinator.stream_engine
-        )
+        engine = self.coordinator.stream_engine
         stream_types = set(getattr(caps, "frontend_stream_types", ()))
         if engine == STREAM_ENGINE_WEBRTC and StreamType.WEB_RTC in stream_types:
-            new_types = {StreamType.WEB_RTC}
+            # Always keep StreamType.HLS alongside StreamType.WEB_RTC so 5G cellular
+            # clients (behind CGNAT / Docker bridge without TURN) automatically fall
+            # back to HLS over HTTPS instead of hanging forever on "Connecting".
+            new_types = {StreamType.WEB_RTC, StreamType.HLS}
         else:
-            # Default HLS mode shares 1 single upstream connection cleanly across
-            # Wi-Fi PC, 5G mobile, and Telegram snapshots without ICE timeouts.
+            # Pure HLS mode skips the 4s WebRTC ICE timeout on 5G and shares 1 single
+            # upstream connection across Wi-Fi PC, 5G mobile, and Telegram snapshots.
             new_types = {StreamType.HLS}
 
         try:
@@ -183,9 +193,7 @@ class AqaraG100Camera(AqaraG100Entity, Camera):
             "active_channel": (
                 data.active_channel if data else self.coordinator.active_channel
             ),
-            "stream_engine": (
-                data.stream_engine if data else self.coordinator.stream_engine
-            ),
+            "stream_engine": self.coordinator.stream_engine,
             "webrtc_provider_available": webrtc_available,
             "privacy_mode": (
                 data.privacy_mode if data else self.coordinator.privacy_mode

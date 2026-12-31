@@ -275,7 +275,7 @@
         "name": "Motore Streaming Live",
         "state": {
           "hls": "HLS / Stream (Predefinito — Wi-Fi + 5G)",
-          "webrtc": "WebRTC (go2rtc — Bassa latenza LAN)"
+          "webrtc": "WebRTC (go2rtc LAN + Fallback HLS 5G)"
         }
       },
       "night_vision": {

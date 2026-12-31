@@ -275,7 +275,7 @@
         "name": "Live Stream Engine",
         "state": {
           "hls": "HLS / Stream (Default — Wi-Fi + 5G)",
-          "webrtc": "WebRTC (go2rtc — Low Latency LAN)"
+          "webrtc": "WebRTC (go2rtc LAN + 5G HLS Fallback)"
         }
       },
       "night_vision": {

@@ -151,8 +151,6 @@ class AqaraG100EngineSelect(AqaraG100Entity, SelectEntity):
     @property
     def current_option(self) -> str | None:
         """Return currently selected stream engine."""
-        if self.coordinator.data is not None:
-            return self.coordinator.data.stream_engine
         return self.coordinator.stream_engine
 
     async def async_select_option(self, option: str) -> None:
