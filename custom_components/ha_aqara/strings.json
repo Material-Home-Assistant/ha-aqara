@@ -274,9 +274,9 @@
       "stream_engine": {
         "name": "Live Stream Engine",
         "state": {
-          "auto": "Auto (HA Default)",
+          "auto": "Auto (HLS Priority — Wi-Fi + 5G)",
           "hls": "HLS / Stream (TCP)",
-          "webrtc": "WebRTC (HA Built-in go2rtc)"
+          "webrtc": "WebRTC (go2rtc — Low Latency LAN)"
         }
       },
       "night_vision": {

@@ -1,4 +1,4 @@
-"""Built-in single-connection RTSP Gatekeeper/Proxy for Aqara Camera G100."""
+"""Built-in bounded RTSP Gatekeeper/Proxy for Aqara Camera G100."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ _UPSTREAM_STREAM_TIMEOUT = 10.0
 _MEDIA_STALL_TIMEOUT = 12.0
 _MIN_MEDIA_BYTES_PER_SEC = 1024
 _STALE_UPSTREAM_SECONDS = 4.5
+_PREEMPT_MIN_AGE_SECONDS = 3.0
 _CSEQ_RE = re.compile(rb"CSeq:\s*(\d+)", re.IGNORECASE)
 
 
@@ -58,14 +59,30 @@ class GatekeeperTelemetry:
     blocked_connections: int
 
 
+@dataclass(slots=True)
+class _GatekeeperSession:
+    """Track one active proxied RTSP connection through the gatekeeper."""
+
+    session_id: int
+    up_writer: asyncio.StreamWriter
+    down_writer: asyncio.StreamWriter
+    connected_ts: float
+    last_activity_ts: float
+    last_upstream_ts: float = 0.0
+    last_media_ts: float = 0.0
+    is_transmitting: bool = False
+    bitrate_kbps: float = 0.0
+    rate_window_start: float = 0.0
+    rate_window_bytes: int = 0
+
+
 class AqaraG100SingleConnGatekeeper:
-    """Local TCP/RTSP gatekeeper limiting camera connections to strictly 1.
+    """Local TCP/RTSP gatekeeper bounding camera connections safely.
 
     All Home Assistant video/snapshot requests connect to 127.0.0.1:<listen_port>.
-    The gatekeeper guarantees that at most 1 upstream TCP socket is ever open
-    to the Aqara G100 camera_ip:rtsp_port, provides zero-latency TCP_NODELAY
-    forwarding, tracks live bytes/bitrate, and supports instant termination when
-    Privacy Mode is activated.
+    Strictly bounds upstream TCP sockets to ``max_connections`` (default 1), automatically
+    preempting an older session when a new viewer connects (after a 3s anti-thrash window),
+    with TCP_NODELAY, frozen-video recovery, live telemetry, and instant Privacy cut.
     """
 
     def __init__(
@@ -93,23 +110,13 @@ class AqaraG100SingleConnGatekeeper:
         self.listen_port: int = 0
         self._lock = asyncio.Lock()
         self._privacy_mode = False
-        self._connecting = False
+        self._pending_connects = 0
+        self._next_session_id = 1
 
-        self._active_connections = 0
+        self._sessions: dict[int, _GatekeeperSession] = {}
         self._blocked_connections = 0
         self._bytes_received = 0
-        self._is_transmitting = False
-        self._bitrate_kbps = 0.0
-        self._connected_ts = 0.0
-        self._last_activity_ts = 0.0
-        self._last_upstream_ts = 0.0
-        self._last_media_ts = 0.0
-        self._rate_window_start = 0.0
-        self._rate_window_bytes = 0
         self._last_telemetry_push_ts = 0.0
-
-        self._active_upstream_writer: asyncio.StreamWriter | None = None
-        self._active_downstream_writer: asyncio.StreamWriter | None = None
 
     @property
     def is_running(self) -> bool:
@@ -158,17 +165,40 @@ class AqaraG100SingleConnGatekeeper:
             )
         return f"rtsp://{self.camera_ip}:{self.rtsp_port}/{clean_channel}"
 
-    def get_telemetry(self) -> GatekeeperTelemetry:
-        """Return current connection, transmission, and bitrate telemetry."""
-        now = time.monotonic()
-        active_now = self._active_connections
-        transmitting_now = (
-            active_now > 0
-            and self._is_transmitting
-            and self._last_media_ts > 0.0
-            and (now - self._last_media_ts) < 5.0
+    def _is_session_transmitting(
+        self, session: _GatekeeperSession, now: float
+    ) -> bool:
+        """Return True if this session has fresh upstream video frames."""
+        return (
+            session.is_transmitting
+            and session.last_media_ts > 0.0
+            and (now - session.last_media_ts) < 5.0
         )
-        bitrate = self._bitrate_kbps if transmitting_now else 0.0
+
+    def _is_session_stale(self, session: _GatekeeperSession, now: float) -> bool:
+        """Return True if a tracked session is closing, silent, or stalled."""
+        if session.up_writer.is_closing() or session.down_writer.is_closing():
+            return True
+        if session.is_transmitting and session.last_media_ts > 0.0:
+            return (now - session.last_media_ts) > _STALE_UPSTREAM_SECONDS
+        if session.last_upstream_ts > 0.0:
+            return (now - session.last_upstream_ts) > _STALE_UPSTREAM_SECONDS
+        return (now - session.connected_ts) > min(self.stale_timeout, 6.0)
+
+    def get_telemetry(self) -> GatekeeperTelemetry:
+        """Return aggregated connection, transmission, and bitrate telemetry."""
+        now = time.monotonic()
+        sessions = list(self._sessions.values())
+        active_now = len(sessions)
+        transmitting_sessions = [
+            s for s in sessions if self._is_session_transmitting(s, now)
+        ]
+        transmitting_now = bool(transmitting_sessions)
+        bitrate = (
+            sum(s.bitrate_kbps for s in transmitting_sessions)
+            if transmitting_now
+            else 0.0
+        )
         return GatekeeperTelemetry(
             running=self.is_running,
             listen_port=self.listen_port,
@@ -206,15 +236,16 @@ class AqaraG100SingleConnGatekeeper:
         if sockets:
             self.listen_port = int(sockets[0].getsockname()[1])
         _LOGGER.debug(
-            "Aqara G100 single-connection gatekeeper listening on 127.0.0.1:%s -> %s:%s",
+            "Aqara G100 RTSP gatekeeper listening on 127.0.0.1:%s -> %s:%s (max=%s)",
             self.listen_port,
             self.camera_ip,
             self.rtsp_port,
+            self.max_connections,
         )
         return self.listen_port
 
     async def async_stop(self) -> None:
-        """Close active upstream session and shut down local gatekeeper."""
+        """Close all active upstream sessions and shut down local gatekeeper."""
         await self.async_force_disconnect()
         if self._server is not None:
             self._server.close()
@@ -224,7 +255,7 @@ class AqaraG100SingleConnGatekeeper:
         self.listen_port = 0
 
     async def async_set_privacy_mode(self, enabled: bool) -> None:
-        """Enable or disable Privacy Mode, cutting any open connection immediately."""
+        """Enable or disable Privacy Mode, cutting all open connections immediately."""
         self._privacy_mode = enabled
         if enabled:
             await self.async_force_disconnect()
@@ -232,36 +263,38 @@ class AqaraG100SingleConnGatekeeper:
             self._notify_state_change()
 
     async def async_force_disconnect(self) -> None:
-        """Forcefully close the active upstream/downstream session immediately."""
+        """Forcefully close all active upstream/downstream sessions immediately."""
         async with self._lock:
-            changed = await self._async_close_active_locked()
+            changed = await self._async_close_all_locked()
         if changed:
             self._notify_state_change()
 
-    async def _async_close_active_locked(self) -> bool:
-        """Close the currently tracked session (must hold self._lock)."""
-        had_active = (
-            self._active_connections > 0
-            or self._active_upstream_writer is not None
-            or self._active_downstream_writer is not None
-        )
-        for writer in (self._active_upstream_writer, self._active_downstream_writer):
-            if writer is not None:
+    async def _async_close_session_locked(self, session_id: int) -> bool:
+        """Close and remove one tracked session (must hold self._lock)."""
+        session = self._sessions.pop(session_id, None)
+        if session is None:
+            return False
+        for writer in (session.up_writer, session.down_writer):
+            writer.close()
+            with suppress(Exception):
+                await asyncio.wait_for(writer.wait_closed(), timeout=0.5)
+        if not self._sessions:
+            self._last_telemetry_push_ts = 0.0
+        return True
+
+    async def _async_close_all_locked(self) -> bool:
+        """Close all tracked sessions (must hold self._lock)."""
+        if not self._sessions:
+            return False
+        sessions = list(self._sessions.values())
+        self._sessions.clear()
+        self._last_telemetry_push_ts = 0.0
+        for session in sessions:
+            for writer in (session.up_writer, session.down_writer):
                 writer.close()
                 with suppress(Exception):
                     await asyncio.wait_for(writer.wait_closed(), timeout=0.5)
-
-        self._active_upstream_writer = None
-        self._active_downstream_writer = None
-        self._active_connections = 0
-        self._is_transmitting = False
-        self._bitrate_kbps = 0.0
-        self._connected_ts = 0.0
-        self._last_upstream_ts = 0.0
-        self._last_media_ts = 0.0
-        self._rate_window_bytes = 0
-        self._last_telemetry_push_ts = 0.0
-        return had_active
+        return True
 
     async def _reject_client(
         self,
@@ -288,35 +321,17 @@ class AqaraG100SingleConnGatekeeper:
             await down_writer.wait_closed()
         self._notify_state_change()
 
-    def _is_active_session_stale_locked(self, now: float) -> bool:
-        """Return True if the active upstream session is dead, silent, or stalled."""
-        if (
-            self._active_upstream_writer is None
-            or self._active_upstream_writer.is_closing()
-            or self._active_downstream_writer is None
-            or self._active_downstream_writer.is_closing()
-        ):
-            return True
-        if self._is_transmitting and self._last_media_ts > 0.0:
-            return (now - self._last_media_ts) > _STALE_UPSTREAM_SECONDS
-        if self._last_upstream_ts > 0.0:
-            return (now - self._last_upstream_ts) > _STALE_UPSTREAM_SECONDS
-        if self._connected_ts > 0.0:
-            return (now - self._connected_ts) > min(self.stale_timeout, 6.0)
-        return (now - self._last_activity_ts) > self.stale_timeout
-
     async def _handle_client(
         self,
         down_reader: asyncio.StreamReader,
         down_writer: asyncio.StreamWriter,
     ) -> None:
-        """Handle an incoming local RTSP client under strict 1-connection limit."""
+        """Handle an incoming local RTSP client under bounded concurrency."""
         _configure_stream_socket(down_writer)
 
-        # If a previous connection is in the middle of handshaking/closing (e.g. fast
-        # Wi-Fi -> 4G reconnect or player reload), wait briefly before deciding.
-        for _ in range(6):
-            if not self._connecting:
+        # Wait briefly only if another connection is mid-handshake.
+        for _ in range(5):
+            if self._pending_connects == 0:
                 break
             await asyncio.sleep(0.1)
 
@@ -324,28 +339,55 @@ class AqaraG100SingleConnGatekeeper:
         async with self._lock:
             if self._privacy_mode:
                 reject_status = b"RTSP/1.0 403 Forbidden"
-            elif self._connecting:
-                reject_status = b"RTSP/1.0 503 Service Unavailable"
-            elif self._active_connections >= self.max_connections:
+            else:
                 now = time.monotonic()
-                if self._is_active_session_stale_locked(now):
+                stale_ids = [
+                    sid
+                    for sid, sess in self._sessions.items()
+                    if self._is_session_stale(sess, now)
+                ]
+                for sid in stale_ids:
                     _LOGGER.debug(
-                        "Replacing stale/silent upstream connection to %s:%s",
+                        "Evicting stale/silent RTSP session #%s to %s:%s",
+                        sid,
                         self.camera_ip,
                         self.rtsp_port,
                     )
-                    await self._async_close_active_locked()
-                else:
+                    await self._async_close_session_locked(sid)
+
+                if (len(self._sessions) + self._pending_connects) >= self.max_connections:
+                    # Preempt the oldest active session once it is past the 3s
+                    # anti-thrash grace window so a new viewer/reconnect takes over
+                    # cleanly while keeping strictly 1 connection to the G100.
+                    oldest = min(
+                        self._sessions.values(),
+                        key=lambda s: s.connected_ts,
+                        default=None,
+                    )
+                    if (
+                        oldest is not None
+                        and self._pending_connects == 0
+                        and (now - oldest.connected_ts) >= _PREEMPT_MIN_AGE_SECONDS
+                    ):
+                        _LOGGER.debug(
+                            "Preempting previous RTSP session #%s for incoming viewer on %s:%s",
+                            oldest.session_id,
+                            self.camera_ip,
+                            self.rtsp_port,
+                        )
+                        await self._async_close_session_locked(oldest.session_id)
+
+                if (len(self._sessions) + self._pending_connects) >= self.max_connections:
                     _LOGGER.debug(
-                        "Blocking extra concurrent connection to %s:%s (limit=%s)",
+                        "Blocking extra concurrent connection to %s:%s (active=%s, limit=%s)",
                         self.camera_ip,
                         self.rtsp_port,
+                        len(self._sessions),
                         self.max_connections,
                     )
                     reject_status = b"RTSP/1.0 503 Service Unavailable"
-
-            if reject_status is None:
-                self._connecting = True
+                else:
+                    self._pending_connects += 1
 
         if reject_status is not None:
             await self._reject_client(down_reader, down_writer, reject_status)
@@ -366,33 +408,34 @@ class AqaraG100SingleConnGatekeeper:
                 err,
             )
             async with self._lock:
-                self._connecting = False
+                self._pending_connects = max(0, self._pending_connects - 1)
             await self._reject_client(
                 down_reader, down_writer, b"RTSP/1.0 502 Bad Gateway"
             )
             return
 
         aborted_by_privacy = False
+        session: _GatekeeperSession | None = None
         async with self._lock:
-            self._connecting = False
+            self._pending_connects = max(0, self._pending_connects - 1)
             if self._privacy_mode or not self.is_running:
                 aborted_by_privacy = True
             else:
                 _configure_stream_socket(up_writer)
                 now = time.monotonic()
-                self._active_connections = 1
-                self._active_upstream_writer = up_writer
-                self._active_downstream_writer = down_writer
-                self._connected_ts = now
-                self._last_activity_ts = now
-                self._last_upstream_ts = 0.0
-                self._last_media_ts = 0.0
-                self._rate_window_start = now
-                self._rate_window_bytes = 0
-                self._is_transmitting = False
-                self._bitrate_kbps = 0.0
+                sid = self._next_session_id
+                self._next_session_id += 1
+                session = _GatekeeperSession(
+                    session_id=sid,
+                    up_writer=up_writer,
+                    down_writer=down_writer,
+                    connected_ts=now,
+                    last_activity_ts=now,
+                    rate_window_start=now,
+                )
+                self._sessions[sid] = session
 
-        if aborted_by_privacy:
+        if aborted_by_privacy or session is None:
             up_writer.close()
             with suppress(Exception):
                 await up_writer.wait_closed()
@@ -406,13 +449,12 @@ class AqaraG100SingleConnGatekeeper:
         stalled = False
         try:
             stalled = await self._relay_bidirectional(
-                down_reader, down_writer, up_reader, up_writer
+                session, down_reader, down_writer, up_reader, up_writer
             )
         finally:
             cleaned = False
             async with self._lock:
-                if self._active_downstream_writer is down_writer:
-                    cleaned = await self._async_close_active_locked()
+                cleaned = await self._async_close_session_locked(session.session_id)
             if cleaned:
                 self._notify_state_change()
             if stalled:
@@ -420,6 +462,7 @@ class AqaraG100SingleConnGatekeeper:
 
     async def _relay_bidirectional(
         self,
+        session: _GatekeeperSession,
         down_reader: asyncio.StreamReader,
         down_writer: asyncio.StreamWriter,
         up_reader: asyncio.StreamReader,
@@ -443,7 +486,7 @@ class AqaraG100SingleConnGatekeeper:
                 if count_upstream:
                     read_timeout = (
                         _UPSTREAM_STREAM_TIMEOUT
-                        if self._is_transmitting
+                        if session.is_transmitting
                         else _UPSTREAM_HANDSHAKE_TIMEOUT
                     )
                     try:
@@ -454,10 +497,11 @@ class AqaraG100SingleConnGatekeeper:
                     except TimeoutError:
                         stalled = True
                         _LOGGER.warning(
-                            "Upstream RTSP stalled for %.1fs on %s:%s; closing session",
+                            "Upstream RTSP stalled for %.1fs on %s:%s (session #%s); closing",
                             read_timeout,
                             self.camera_ip,
                             self.rtsp_port,
+                            session.session_id,
                         )
                         break
                 else:
@@ -468,59 +512,59 @@ class AqaraG100SingleConnGatekeeper:
                 await dst.drain()
 
                 now = time.monotonic()
-                self._last_activity_ts = now
+                session.last_activity_ts = now
                 if count_upstream:
-                    self._last_upstream_ts = now
+                    session.last_upstream_ts = now
                     chunk_len = len(data)
                     session_bytes += chunk_len
                     self._bytes_received += chunk_len
-                    self._rate_window_bytes += chunk_len
-                    was_transmitting = self._is_transmitting
-                    # Real H.264/RTP media frames are never ASCII RTSP/1.0 keepalive
-                    # replies; track media freshness separately so frozen video with
-                    # active keepalives is still detected and reset.
+                    session.rate_window_bytes += chunk_len
+                    was_transmitting = session.is_transmitting
                     is_rtsp_ctrl = data.startswith(b"RTSP/")
                     is_media_chunk = not is_rtsp_ctrl and (
                         chunk_len >= 256
                         or (chunk_len >= 64 and data.lstrip().startswith(b"$"))
                     )
                     if is_media_chunk:
-                        self._last_media_ts = now
-                    if session_bytes >= 8192 or (is_media_chunk and session_bytes >= 2048):
-                        self._is_transmitting = True
-                        if self._last_media_ts == 0.0:
-                            self._last_media_ts = now
-                    elapsed = now - self._rate_window_start
+                        session.last_media_ts = now
+                    if session_bytes >= 8192 or (
+                        is_media_chunk and session_bytes >= 2048
+                    ):
+                        session.is_transmitting = True
+                        if session.last_media_ts == 0.0:
+                            session.last_media_ts = now
+                    elapsed = now - session.rate_window_start
                     rate_updated = False
                     if elapsed >= 1.0:
-                        bytes_per_sec = self._rate_window_bytes / elapsed
-                        self._bitrate_kbps = bytes_per_sec * 8.0 / 1000.0
+                        bytes_per_sec = session.rate_window_bytes / elapsed
+                        session.bitrate_kbps = bytes_per_sec * 8.0 / 1000.0
                         if bytes_per_sec >= _MIN_MEDIA_BYTES_PER_SEC:
-                            self._last_media_ts = now
-                        self._rate_window_start = now
-                        self._rate_window_bytes = 0
+                            session.last_media_ts = now
+                        session.rate_window_start = now
+                        session.rate_window_bytes = 0
                         rate_updated = True
                     if (
-                        self._is_transmitting
-                        and self._last_media_ts > 0.0
-                        and (now - self._last_media_ts) >= _MEDIA_STALL_TIMEOUT
+                        session.is_transmitting
+                        and session.last_media_ts > 0.0
+                        and (now - session.last_media_ts) >= _MEDIA_STALL_TIMEOUT
                     ):
                         stalled = True
                         _LOGGER.warning(
                             "Upstream RTSP video frozen (no media frames for %.1fs, "
-                            "bitrate=%.1f kbps) on %s:%s; resetting session",
-                            now - self._last_media_ts,
-                            self._bitrate_kbps,
+                            "bitrate=%.1f kbps) on %s:%s (session #%s); resetting",
+                            now - session.last_media_ts,
+                            session.bitrate_kbps,
                             self.camera_ip,
                             self.rtsp_port,
+                            session.session_id,
                         )
                         break
-                    if self._is_transmitting and not was_transmitting:
+                    if session.is_transmitting and not was_transmitting:
                         self._last_telemetry_push_ts = now
                         self._notify_state_change()
                     elif (
                         rate_updated
-                        and self._is_transmitting
+                        and session.is_transmitting
                         and (now - self._last_telemetry_push_ts) >= 2.0
                     ):
                         self._last_telemetry_push_ts = now
@@ -531,22 +575,25 @@ class AqaraG100SingleConnGatekeeper:
             asyncio.create_task(_pump(up_reader, down_writer, count_upstream=True)),
         ]
         try:
-            _, pending = await asyncio.wait(
+            done, pending = await asyncio.wait(
                 tasks, return_when=asyncio.FIRST_COMPLETED
             )
             for task in pending:
                 task.cancel()
-                with suppress(asyncio.CancelledError, Exception):
+            for task in (*done, *pending):
+                with suppress(asyncio.CancelledError, OSError, ConnectionError, Exception):
                     await task
         except asyncio.CancelledError:
             for task in tasks:
                 task.cancel()
+            for task in tasks:
                 with suppress(asyncio.CancelledError, Exception):
                     await task
             raise
         except (OSError, ConnectionError):
             for task in tasks:
                 task.cancel()
+            for task in tasks:
                 with suppress(asyncio.CancelledError, Exception):
                     await task
         return stalled

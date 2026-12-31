@@ -249,12 +249,8 @@ class AqaraG100DataUpdateCoordinator(DataUpdateCoordinator[AqaraG100State]):
         self.hass.loop.call_soon_threadsafe(_publish)
 
     def _handle_gatekeeper_stalled(self) -> None:
-        """Stop HA's PyAV stream worker when the gatekeeper detects a frozen feed."""
-
-        def _schedule() -> None:
-            self.hass.async_create_task(self._async_stop_ha_streams())
-
-        self.hass.loop.call_soon_threadsafe(_schedule)
+        """Push updated telemetry when a stalled session closes without killing HA's HLS token."""
+        self._handle_gatekeeper_push()
 
     def _compute_stream_status(self, *, online: bool, is_transmitting: bool) -> str:
         """Determine unified stream status string."""

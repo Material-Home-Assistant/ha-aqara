@@ -24,7 +24,7 @@ DEFAULT_RTSP_PORT = 8554
 DEFAULT_TALKBACK_TCP_PORT = 54324
 DEFAULT_TALKBACK_UDP_PORT = 54323
 
-# Built-in Single-Connection Gatekeeper limits
+# Built-in Single-Connection RTSP Gatekeeper limit (new connection preempts older session)
 MAX_CAMERA_CONNECTIONS = 1
 DEFAULT_CHANNEL = "ch1"
 DEFAULT_SCAN_INTERVAL_SECONDS = 4

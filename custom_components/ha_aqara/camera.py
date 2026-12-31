@@ -25,7 +25,6 @@ except ImportError:  # pragma: no cover - legacy HA fallback
 from .const import (
     DOMAIN,
     MAX_CAMERA_CONNECTIONS,
-    STREAM_ENGINE_HLS,
     STREAM_ENGINE_WEBRTC,
 )
 from .coordinator import AqaraG100DataUpdateCoordinator
@@ -126,12 +125,12 @@ class AqaraG100Camera(AqaraG100Entity, Camera):
             else self.coordinator.stream_engine
         )
         stream_types = set(getattr(caps, "frontend_stream_types", ()))
-        if engine == STREAM_ENGINE_HLS:
-            new_types = {StreamType.HLS}
-        elif engine == STREAM_ENGINE_WEBRTC and StreamType.WEB_RTC in stream_types:
+        if engine == STREAM_ENGINE_WEBRTC and StreamType.WEB_RTC in stream_types:
             new_types = {StreamType.WEB_RTC}
         else:
-            return caps
+            # Both Auto and HLS prioritize shared single-connection HLS so Wi-Fi PC,
+            # 5G mobile, and Telegram snapshots share 1 upstream connection cleanly.
+            new_types = {StreamType.HLS}
 
         try:
             return replace(caps, frontend_stream_types=new_types)
@@ -225,26 +224,23 @@ class AqaraG100Camera(AqaraG100Entity, Camera):
             else None
         )
 
-        # 1. If HA's single live stream worker is actively receiving fresh video,
-        # grab the frame directly from PyAV memory without opening a 2nd connection.
-        # If the worker exists but the gatekeeper reports no live video frames, stop
-        # the zombie worker so HA never serves a frozen keyframe from hours ago.
-        if self.stream is not None:
-            if (
-                telemetry.is_transmitting
-                and getattr(self.stream, "available", False)
-                and hasattr(self.stream, "async_get_image")
-            ):
-                with suppress(Exception):
-                    image = await self.stream.async_get_image(
-                        width=width, height=height
-                    )
-                    if image:
-                        self._last_snapshot = image
-                        self._last_snapshot_ts = now
-                        return image
-            elif not telemetry.is_transmitting and telemetry.active_connections == 0:
-                await self._async_stop_stream_worker()
+        # 1. If HA's live stream worker is actively receiving fresh video, grab the
+        # frame directly from PyAV memory without opening another RTSP connection.
+        # Never stop self.stream here so an open HLS viewer can auto-reconnect cleanly.
+        if (
+            self.stream is not None
+            and telemetry.is_transmitting
+            and getattr(self.stream, "available", False)
+            and hasattr(self.stream, "async_get_image")
+        ):
+            with suppress(Exception):
+                image = await self.stream.async_get_image(
+                    width=width, height=height
+                )
+                if image:
+                    self._last_snapshot = image
+                    self._last_snapshot_ts = now
+                    return image
 
         idle_guard = (
             data.idle_transmission_guard
