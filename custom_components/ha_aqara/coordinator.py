@@ -239,7 +239,14 @@ class AqaraG100DataUpdateCoordinator(DataUpdateCoordinator[AqaraG100State]):
             camera_active=self.data.camera_active,
             wifi_rssi=self.data.wifi_rssi,
         )
-        self.hass.loop.call_soon_threadsafe(self.async_set_updated_data, updated)
+        def _publish() -> None:
+            # Update coordinator data and notify entities WITHOUT calling
+            # async_set_updated_data(), which cancels and resets the 4s periodic
+            # Aqara Cloud polling timer every 2s while streaming!
+            self.data = updated
+            self.async_update_listeners()
+
+        self.hass.loop.call_soon_threadsafe(_publish)
 
     def _handle_gatekeeper_stalled(self) -> None:
         """Stop HA's PyAV stream worker when the gatekeeper detects a frozen feed."""
