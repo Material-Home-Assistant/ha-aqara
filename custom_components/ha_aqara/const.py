@@ -24,8 +24,8 @@ DEFAULT_RTSP_PORT = 8554
 DEFAULT_TALKBACK_TCP_PORT = 54324
 DEFAULT_TALKBACK_UDP_PORT = 54323
 
-# Built-in RTSP Gatekeeper limit (max 3 concurrent slots; oldest session auto-closed when full)
-MAX_CAMERA_CONNECTIONS = 3
+# Built-in 1-to-N RTSP Multiplexer Hub limit (strictly 1 physical G100 connection, unlimited HA clients)
+MAX_CAMERA_CONNECTIONS = 1
 DEFAULT_CHANNEL = "ch1"
 DEFAULT_SCAN_INTERVAL_SECONDS = 4
 AQARA_CONFIG_POLL_INTERVAL_SECONDS = 60.0

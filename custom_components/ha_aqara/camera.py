@@ -153,8 +153,8 @@ class AqaraG100Camera(AqaraG100Entity, Camera):
             with suppress(Exception):
                 await self.stream.stop()
             self.stream = None
-        self._last_snapshot = None
-        self._last_snapshot_ts = 0.0
+            self._last_snapshot = None
+            self._last_snapshot_ts = 0.0
 
     @property
     def available(self) -> bool:
@@ -205,6 +205,7 @@ class AqaraG100Camera(AqaraG100Entity, Camera):
             ),
             "active_connections": telemetry.active_connections,
             "max_connections": MAX_CAMERA_CONNECTIONS,
+            "local_subscribers": telemetry.subscribers,
             "blocked_connections": telemetry.blocked_connections,
             "bitrate_kbps": telemetry.bitrate_kbps,
             "gatekeeper_port": telemetry.listen_port,
@@ -262,20 +263,17 @@ class AqaraG100Camera(AqaraG100Entity, Camera):
         if idle_guard and not telemetry.is_transmitting:
             return fresh_cached or _IDLE_PNG
 
-        # 3. If another consumer (e.g. WebRTC/go2rtc) holds the single camera slot,
-        # avoid spawning a competing ffmpeg process.
-        if telemetry.active_connections >= MAX_CAMERA_CONNECTIONS:
-            return fresh_cached or _IDLE_PNG
-
-        # 4. Rate-limit on-demand standby snapshots when idle guard is disabled so
-        # rapid dashboard refreshes do not hammer the G100 RTSP server.
+        # 3. Rate-limit on-demand snapshots when idle guard is disabled (or when
+        # capturing via the in-RAM RTSP Multiplexer Hub while WebRTC/Preload is active)
+        # so rapid dashboard refreshes stay instantaneous without spamming ffmpeg.
         if (
             self._last_snapshot is not None
             and (now - self._last_snapshot_ts) < _LIVE_SNAPSHOT_MIN_INTERVAL_SECONDS
         ):
             return self._last_snapshot
 
-        # 5. Capture a fresh frame through the built-in gatekeeper.
+        # 4. Capture a fresh frame through the built-in 1-to-N RTSP Multiplexer Hub
+        # (reuses the existing single G100 connection + cached GOP keyframe in RAM!).
         local_url = self.coordinator.client.gatekeeper.local_rtsp_url(
             self.coordinator.active_channel
         )

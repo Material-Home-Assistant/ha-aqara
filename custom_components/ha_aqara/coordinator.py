@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -35,6 +36,9 @@ from .local_client import AqaraG100LocalClient
 
 _LOGGER = logging.getLogger(__name__)
 STORAGE_VERSION = 1
+_ZOMBIE_STREAM_PURGE_SECONDS = 35.0
+_AUTO_HEAL_COOLDOWN_SECONDS = 180.0
+_AUTO_HEAL_MAX_CONSECUTIVE = 2
 
 
 @dataclass(slots=True)
@@ -115,6 +119,10 @@ class AqaraG100DataUpdateCoordinator(DataUpdateCoordinator[AqaraG100State]):
         self._spotlight_override_until: float = 0.0
         self._resource_values: dict[str, str] = {}
         self._resource_override_until: dict[str, float] = {}
+        self._no_media_since: float = 0.0
+        self._auto_healing_rtsp: bool = False
+        self._last_auto_heal_ts: float = 0.0
+        self._auto_heal_attempts: int = 0
         self.active_channel: str = str(
             entry.options.get(
                 CONF_DEFAULT_CHANNEL,
@@ -249,8 +257,67 @@ class AqaraG100DataUpdateCoordinator(DataUpdateCoordinator[AqaraG100State]):
         self.hass.loop.call_soon_threadsafe(_publish)
 
     def _handle_gatekeeper_stalled(self) -> None:
-        """Push updated telemetry when a stalled session closes without killing HA's HLS token."""
+        """Trigger telemetry update and auto-heal check when upstream RTSP stalls."""
         self._handle_gatekeeper_push()
+        if (
+            self.client.gatekeeper.consecutive_stalls >= 2
+            and not self.privacy_mode
+            and self.client.aqara_app.is_configured
+        ):
+
+            def _schedule_heal() -> None:
+                self.hass.async_create_task(self._async_auto_heal_rtsp_encoder())
+
+            self.hass.loop.call_soon_threadsafe(_schedule_heal)
+
+    async def _async_auto_heal_rtsp_encoder(self) -> None:
+        """Silently cycle G100 video pipeline (set_video 0 -> 1) when RTSP daemon hangs."""
+        if (
+            self._auto_healing_rtsp
+            or self.privacy_mode
+            or not self.client.aqara_app.is_configured
+        ):
+            return
+        now = time.monotonic()
+        if (
+            self._last_auto_heal_ts > 0.0
+            and (now - self._last_auto_heal_ts) < _AUTO_HEAL_COOLDOWN_SECONDS
+        ):
+            return
+        if self._auto_heal_attempts >= _AUTO_HEAL_MAX_CONSECUTIVE:
+            return
+
+        self._auto_healing_rtsp = True
+        self._last_auto_heal_ts = now
+        self._auto_heal_attempts += 1
+        _LOGGER.warning(
+            "Aqara G100 (%s) RTSP video stalled %dx consecutively; "
+            "auto-restarting camera RTSP pipeline (attempt %d/%d)",
+            self.client.camera_ip,
+            self.client.gatekeeper.consecutive_stalls,
+            self._auto_heal_attempts,
+            _AUTO_HEAL_MAX_CONSECUTIVE,
+        )
+        try:
+            # Keep HA Privacy Mode OFF via override window while cycling camera sleep
+            self._privacy_override_until = time.monotonic() + 25.0
+            await self._async_stop_ha_streams()
+            await self.client.gatekeeper.async_force_disconnect()
+            await self.client._async_ensure_aqara_device_id()
+            await self.client.aqara_app.async_set_camera_sleep(True)
+            await asyncio.sleep(1.2)
+            if not self.privacy_mode:
+                await self.client.aqara_app.async_set_camera_sleep(False)
+                self.client.gatekeeper.reset_stall_counter()
+                self.client.aqara_app.schedule_config_refresh(16.0)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning(
+                "Aqara G100 (%s) automatic RTSP recovery failed: %s",
+                self.client.camera_ip,
+                err,
+            )
+        finally:
+            self._auto_healing_rtsp = False
 
     def _compute_stream_status(self, *, online: bool, is_transmitting: bool) -> str:
         """Determine unified stream status string."""
@@ -328,6 +395,27 @@ class AqaraG100DataUpdateCoordinator(DataUpdateCoordinator[AqaraG100State]):
         )
         telemetry = self.client.gatekeeper.get_telemetry()
         online = bool(probe["online"])
+
+        # Purge any zombie HA HLS stream worker that has received zero real video
+        # frames for >= 20s so HlsStreamOutput never holds frozen hours-old segments
+        # (e.g. stuck on 20:30 all evening). Reset auto-heal counter on healthy video.
+        now_check = time.monotonic()
+        if telemetry.is_transmitting:
+            self._no_media_since = 0.0
+            self._auto_heal_attempts = 0
+        else:
+            if self._no_media_since == 0.0:
+                self._no_media_since = now_check
+            elif (now_check - self._no_media_since) >= _ZOMBIE_STREAM_PURGE_SECONDS:
+                await self._async_stop_ha_streams()
+                self._no_media_since = now_check
+                if (
+                    self.client.gatekeeper.consecutive_stalls >= 2
+                    and online
+                    and not self.privacy_mode
+                    and self.client.aqara_app.is_configured
+                ):
+                    self.hass.async_create_task(self._async_auto_heal_rtsp_encoder())
 
         # Sync status LED, spotlight, and privacy sleep state if changed from Aqara mobile app,
         # honoring a 15s propagation window after an HA write so stale cloud reads never revert UI.
